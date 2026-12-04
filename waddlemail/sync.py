@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Callable
@@ -66,6 +67,9 @@ class SyncEngine:
                     self.graph.delete_message(ch["message_id"])
                 elif ch["field"] == "isRead":
                     self.graph.update_message(ch["message_id"], {"isRead": ch["value"] == "1"})
+                elif ch["field"] == "categories":
+                    self.graph.update_message(ch["message_id"],
+                                              {"categories": json.loads(ch["value"])})
                 else:
                     self.graph.update_message(ch["message_id"],
                                               {"flag": {"flagStatus": ch["value"]}})

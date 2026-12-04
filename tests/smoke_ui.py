@@ -755,6 +755,7 @@ def contacts_checks():
 
     edit = RecipientEdit(suggestions(st))
     edit.setText("Ann <a@x>; proj")
+    edit._edited(edit.text())  # (as if typed: the field remembers what came before)
     comp = edit.completer()
     comp.setCompletionPrefix("proj")
     check(comp.completionCount() == 1 and comp.currentCompletion().endswith("; "),
@@ -1898,6 +1899,17 @@ def organize_checks():
     check(favs.topLevelItemCount() == 1 and favs.topLevelItem(0).text(0) == "Inbox"
           and pane.topLevelItem(0).data(0, ID_ROLE) == "a",
           "Add to Favorites puts the folder, named, in the box (the tree is unchanged)")
+    # the view starts on the top favorite (here the Inbox is the only one; then another)
+    box, start = w._startup_folder()
+    check(start == "in" and box is w.mailboxes.for_folder("in"),
+          "the view starts on the top favorite")
+    w._current_folder = None
+    w._current_message = None
+    w._initial_sync_done((start, None, []))
+    wait(200)
+    check(w._current_folder == "in" and favs.current_folder() == "in"
+          and pane.current_folder() is None,
+          "...selected in the Favorites box, not the folder tree")
     favs.select_folder("in")
     wait(300)
     check(w._current_folder == "in" and pane.currentItem() is None,

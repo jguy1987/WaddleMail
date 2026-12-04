@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..calendars import describe_recurrence
+from ..categories import DEFAULT_COLOR
 from ..store import Store
 from ..tasks import GROUPS, QUICK, due_group
 from . import iconset
@@ -37,6 +38,8 @@ class TasksPage(QWidget):
     editRequested = Signal(str)              # task id
     completeRequested = Signal(list, bool)   # task ids, complete?
     dueRequested = Signal(list, str)         # task ids, a QUICK key
+    categoryRequested = Signal(list, str, bool)  # task ids, category, put in it (else out)?
+    manageCategoriesRequested = Signal()
     deleteRequested = Signal(list)           # task ids
     openEmailRequested = Signal(str)         # task id
     refreshRequested = Signal()
@@ -203,6 +206,8 @@ class TasksPage(QWidget):
         item = QTreeWidgetItem(["", "", r["title"] or "(no subject)",
                                 f"{due:%a} {due.day} {due:%b}" if due else "",
                                 lst["name"] if lst else "", ", ".join(cats)])
+        if cats:  # the first category's colour beside the names
+            item.setIcon(5, color_icon(colors.get(cats[0], DEFAULT_COLOR)))
         item.setData(0, ID_ROLE, r["id"])
         item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
                       | Qt.ItemFlag.ItemIsUserCheckable)
@@ -297,6 +302,7 @@ class TasksPage(QWidget):
             follow = menu.addMenu(iconset.load("flag"), "&Follow up")
             for key, label in QUICK:
                 follow.addAction(label, lambda k=key: self.dueRequested.emit(ids, k))
+            self._category_menu(menu, ids, rows)
             if len(ids) == 1 and self._has_email(rows[0]):
                 menu.addAction(iconset.load("mail"), "Open &email",
                                lambda: self.openEmailRequested.emit(ids[0]))
@@ -307,6 +313,22 @@ class TasksPage(QWidget):
         menu.addAction(iconset.load("square-check-big"), "New &task…",
                        lambda: self.newRequested.emit(self.current_list()))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _category_menu(self, menu: QMenu, ids: list, rows: list) -> None:
+        colors = self.store.category_colors()
+        sub = menu.addMenu(iconset.load("tag"), "Cate&gorize")
+        have = [set(json.loads(r["categories"] or "[]")) if r is not None else set()
+                for r in rows]
+        for name, color in colors.items():
+            act = sub.addAction(color_icon(color), name)
+            act.setCheckable(True)
+            on = bool(have) and all(name in h for h in have)
+            act.setChecked(on)
+            act.triggered.connect(lambda _=False, n=name, o=on: self.categoryRequested.emit(
+                ids, n, not o))
+        if colors:
+            sub.addSeparator()
+        sub.addAction("&Manage categories…", self.manageCategoriesRequested.emit)
 
     def _has_email(self, row) -> bool:
         if row is None:

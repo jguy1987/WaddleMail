@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS messages(
     flag TEXT,                      -- notFlagged / flagged / complete
     last_verb INTEGER,              -- 102 replied, 103 replied all, 104 forwarded
     size INTEGER,
-    meeting TEXT                    -- eventMessageRequest / eventMessage / eventMessageResponse
+    meeting TEXT,                   -- eventMessageRequest / eventMessage / eventMessageResponse
+    categories TEXT                 -- JSON [name, ...]
 );
 CREATE INDEX IF NOT EXISTS idx_messages_folder_received
     ON messages(folder_id, received DESC);
@@ -240,16 +241,17 @@ CREATE TABLE IF NOT EXISTS recipients(
 # the next sync fetches the new fields for mail already stored.
 _NEW_MESSAGE_COLUMNS = {
     "to_recipients": "TEXT", "cc_recipients": "TEXT", "importance": "TEXT", "flag": "TEXT",
-    "last_verb": "INTEGER", "size": "INTEGER",
+    "last_verb": "INTEGER", "size": "INTEGER", "categories": "TEXT",
 }
 
 _UPSERT_MESSAGE = """
 INSERT INTO messages(id, folder_id, conversation_id, subject, sender_name, sender_addr,
                      received, is_read, has_attachments, preview, to_recipients, cc_recipients,
-                     importance, flag, last_verb, size, meeting)
+                     importance, flag, last_verb, size, meeting, categories)
 VALUES(:id, :folder_id, :conversation_id, :subject, :sender_name, :sender_addr,
        :received, COALESCE(:is_read, 0), COALESCE(:has_attachments, 0), :preview,
-       :to_recipients, :cc_recipients, :importance, :flag, :last_verb, :size, :meeting)
+       :to_recipients, :cc_recipients, :importance, :flag, :last_verb, :size, :meeting,
+       COALESCE(:categories, '[]'))
 ON CONFLICT(id) DO UPDATE SET
     folder_id       = CASE WHEN EXISTS(SELECT 1 FROM pending p
                                        WHERE p.message_id = :id AND p.field = 'move')
@@ -266,6 +268,9 @@ ON CONFLICT(id) DO UPDATE SET
     flag            = CASE WHEN EXISTS(SELECT 1 FROM pending p
                                        WHERE p.message_id = :id AND p.field = 'flag')
                            THEN flag ELSE COALESCE(excluded.flag, flag) END,
+    categories      = CASE WHEN EXISTS(SELECT 1 FROM pending p
+                                       WHERE p.message_id = :id AND p.field = 'categories')
+                           THEN categories ELSE COALESCE(:categories, categories) END,
     has_attachments = COALESCE(:has_attachments, has_attachments),
     preview         = COALESCE(excluded.preview, preview),
     to_recipients   = COALESCE(excluded.to_recipients, to_recipients),
@@ -327,6 +332,7 @@ def _row_from_item(item: dict, folder_id: str) -> dict:
         "last_verb": prop(PROP_LAST_VERB),
         "size": prop(PROP_SIZE),
         "meeting": meeting_kind(item.get("@odata.type")),
+        "categories": json.dumps(item["categories"] or []) if "categories" in item else None,
     }
 
 
@@ -349,7 +355,7 @@ def _people(addresses: list[str]) -> list[list[str]]:
 
 
 _SEARCH_COLUMNS = ("subject", "sender_name", "sender_addr", "to_recipients", "cc_recipients",
-                   "preview")
+                   "preview", "categories")
 
 
 class Store:
@@ -734,6 +740,26 @@ class Store:
                 changed.append(mid)
         return changed
 
+    def set_message_categories(self, mailbox_id: str, message_ids: list[str],
+                               add: list[str] = (), remove: list[str] = ()) -> list[str]:
+        """Put messages in the categories `add` and take them out of `remove` locally, and queue
+        the change. Returns the ids that changed."""
+        changed = []
+        with self.conn as c:
+            for mid in message_ids:
+                row = c.execute("SELECT categories FROM messages WHERE id=?", (mid,)).fetchone()
+                if row is None:
+                    continue
+                old = json.loads(row["categories"] or "[]")
+                new = [n for n in old if n not in remove]
+                new += [n for n in add if n not in new]
+                if new == old:
+                    continue
+                c.execute("UPDATE messages SET categories=? WHERE id=?", (json.dumps(new), mid))
+                self._queue(c, mailbox_id, mid, "categories", json.dumps(new), json.dumps(old))
+                changed.append(mid)
+        return changed
+
     def move_messages(self, mailbox_id: str, message_ids: list[str], dest: str) -> list[str]:
         """Move messages to folder `dest` locally (counts included) and queue the move."""
         changed = []
@@ -823,6 +849,9 @@ class Store:
                           (int(row["old"]), row["message_id"]))
             elif row["field"] in ("move", "delete"):
                 c.execute("UPDATE messages SET folder_id=? WHERE id=?",
+                          (row["old"], row["message_id"]))
+            elif row["field"] == "categories":
+                c.execute("UPDATE messages SET categories=? WHERE id=?",
                           (row["old"], row["message_id"]))
             else:
                 c.execute("UPDATE messages SET flag=? WHERE id=?", (row["old"], row["message_id"]))
@@ -1153,6 +1182,23 @@ class Store:
             c.execute("DELETE FROM categories WHERE account_id=?", (account_id,))
             c.executemany("INSERT OR REPLACE INTO categories(account_id, name, color)"
                           " VALUES(?,?,?)", [(account_id, n, col) for n, col in rows])
+
+    def messages_in_category(self, mailbox_id: str, name: str) -> list[str]:
+        """Ids of a mailbox's stored messages that are in the category."""
+        return [r[0] for r in self.conn.execute(
+            "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id"
+            " WHERE f.mailbox_id=? AND m.categories IS NOT NULL AND EXISTS"
+            " (SELECT 1 FROM json_each(m.categories) WHERE value=?)", (mailbox_id, name))]
+
+    def events_in_category(self, account_id: str, name: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM events WHERE account_id=? AND categories IS NOT NULL AND EXISTS"
+            " (SELECT 1 FROM json_each(categories) WHERE value=?)", (account_id, name)).fetchall()
+
+    def tasks_in_category(self, account_id: str, name: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM tasks WHERE account_id=? AND categories IS NOT NULL AND EXISTS"
+            " (SELECT 1 FROM json_each(categories) WHERE value=?)", (account_id, name)).fetchall()
 
     def category_colors(self) -> dict[str, str]:
         return {r["name"]: r["color"] for r in self.conn.execute(

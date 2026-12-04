@@ -40,7 +40,7 @@ SYSTEM = ("syncissues", "conflicts", "localfailures", "serverfailures")
 NO_SUBFOLDERS = frozenset({"outbox", *SYSTEM})
 MESSAGE_FIELDS = (
     "id,parentFolderId,conversationId,subject,from,toRecipients,ccRecipients,receivedDateTime,"
-    "isRead,hasAttachments,importance,flag,bodyPreview"
+    "isRead,hasAttachments,importance,flag,bodyPreview,categories"
 )
 CONTACT_FIELDS = (
     "id,displayName,givenName,surname,emailAddresses,businessPhones,mobilePhone,homePhones,"
@@ -79,7 +79,10 @@ def meeting_kind(odata_type: str | None) -> str | None:
 
 
 # Delta cursors remember the query they were made with: when it changes, they are made again.
-DELTA_QUERY_VERSION = "2"  # 2: reply state with a single "id eq" filter
+# Permissions asked for only when the feature is first used (not at sign-in).
+ROOM_SCOPES = ["Place.Read.All"]
+CATEGORY_SCOPES = ["MailboxSettings.ReadWrite"]
+DELTA_QUERY_VERSION = "3"  # 2: reply state with a single "id eq" filter; 3: categories
 
 
 def _network_problem(exc: requests.RequestException) -> str:
@@ -119,9 +122,11 @@ class GraphClient:
         session: requests.Session | None = None,
         sleep: Callable[[float], None] = time.sleep,
         user: str | None = None,
+        scoped_token: Callable[[list[str]], str] | None = None,
     ) -> None:
         """`user` is a shared/delegated mailbox address; None means the signed-in user's own."""
         self._token = token_provider
+        self._scoped_token = scoped_token  # token for extra permissions (see auth.get_token)
         self._base = base.rstrip("/")
         self._root = f"/users/{quote(user, safe='@')}" if user else "/me"
 
@@ -135,7 +140,8 @@ class GraphClient:
 
     def _request(self, url: str, params: dict | None = None, headers: dict | None = None,
                  retries: int = 5, method: str = "GET", json: dict | None = None,
-                 data: bytes | None = None, raw: bool = False, once: bool = False):
+                 data: bytes | None = None, raw: bool = False, once: bool = False,
+                 scopes: list[str] | None = None):
         """JSON in and out; or `data` bytes in and, with `raw`, the response bytes out.
 
         `once`, for sending mail: on a new connection (one kept open from before may have
@@ -147,7 +153,9 @@ class GraphClient:
         for attempt in range(retries):
             fresh = requests.Session() if once and self._own_session else None
             try:
-                hdrs = {"Authorization": f"Bearer {self._token()}", **(headers or {})}
+                token = self._scoped_token(scopes) if scopes and self._scoped_token \
+                    else self._token()
+                hdrs = {"Authorization": f"Bearer {token}", **(headers or {})}
                 r = (fresh or self._s).request(method, full, params=params, headers=hdrs,
                                                json=json, data=data, timeout=30)
             except AuthError as exc:
@@ -178,9 +186,9 @@ class GraphClient:
         raise GraphError("Graph request failed after retries")
 
     def _paged(self, url: str, params: dict | None = None,
-               headers: dict | None = None) -> Iterator[dict]:
+               headers: dict | None = None, scopes: list[str] | None = None) -> Iterator[dict]:
         while url:
-            data = self._request(url, params=params, headers=headers)
+            data = self._request(url, params=params, headers=headers, scopes=scopes)
             yield from data.get("value", [])
             url = data.get("@odata.nextLink")
             params = None  # nextLink already carries the query
@@ -385,6 +393,45 @@ class GraphClient:
     def categories(self) -> list[dict]:
         """Your Outlook categories: displayName and color (preset0..preset24 or none)."""
         return self._request(f"{self._root}/outlook/masterCategories").get("value") or []
+
+    def create_category(self, name: str, color: str) -> dict:
+        """A new Outlook category (`color`: preset0..preset24). Its name is fixed once made."""
+        return self._request(f"{self._root}/outlook/masterCategories", method="POST",
+                             json={"displayName": name, "color": color},
+                             scopes=CATEGORY_SCOPES)
+
+    def update_category(self, name: str, color: str) -> None:
+        """Change a category's colour (Outlook doesn't allow renaming one)."""
+        found = next((c for c in self.categories() if c.get("displayName") == name), None)
+        if found is None:
+            raise GraphError(f"No category named {name}", 404)
+        self._request(f"{self._root}/outlook/masterCategories/{quote(found['id'], safe='')}",
+                      method="PATCH", json={"color": color}, scopes=CATEGORY_SCOPES)
+
+    def delete_category(self, name: str) -> None:
+        found = next((c for c in self.categories() if c.get("displayName") == name), None)
+        if found is not None:
+            self._request(
+                f"{self._root}/outlook/masterCategories/{quote(found['id'], safe='')}",
+                method="DELETE", scopes=CATEGORY_SCOPES)
+
+    # -- rooms ---------------------------------------------------------
+    def room_lists(self) -> list[dict]:
+        """The organization's room lists (a building's rooms): id, displayName, emailAddress."""
+        return list(self._paged("/places/microsoft.graph.roomlist", params={"$top": 100},
+                                scopes=ROOM_SCOPES))
+
+    def rooms(self, room_list_id: str | None = None, limit: int = 3000) -> list[dict]:
+        """Bookable rooms (displayName, emailAddress, capacity, building, floorNumber, ...):
+        all of them, or the ones in a room list."""
+        url = (f"/places/{quote(room_list_id, safe='')}/microsoft.graph.roomlist/rooms"
+               if room_list_id else "/places/microsoft.graph.room")
+        out: list[dict] = []
+        for room in self._paged(url, params={"$top": 100}, scopes=ROOM_SCOPES):
+            out.append(room)
+            if len(out) >= limit:
+                break
+        return out
 
     # -- contacts ------------------------------------------------------
     def contact_folders(self) -> list[dict]:

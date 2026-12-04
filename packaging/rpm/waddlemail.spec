@@ -1,5 +1,5 @@
 Name:           waddlemail
-Version:        1.0.3
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Linux mail client for Microsoft 365
 
@@ -44,6 +44,14 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 %{_datadir}/icons/hicolor/*/apps/waddlemail*
 
 %changelog
+* Thu Dec 03 2026 John Mish <jmish1987@gmail.com> - 1.1.0-1
+- Tab completes the address being typed in To, Cc and Bcc; the list is ranked, best match and most contacted first
+- Rooms: book a meeting room from the event editor (seats, building, equipment, free at that time)
+- Colour categories on mail, meetings and tasks: add, recolour, rename and delete them (Edit > Categories)
+- The view starts on the top favorite
+- Web addresses become links as you type or paste them
+- Fixed: a long conversation whose pictures repeat in every reply no longer shows a blank message
+- Fixed: turning bold (or italic, underline) off after typing no longer changes the word just typed
 * Thu Nov 19 2026 John Mish <jmish1987@gmail.com> - 1.0.3-1
 - A draft opens for editing (double-click or Enter in Drafts); saving or sending updates it (#4)
 - A draft changed or sent from another client no longer shows its old text (#5)

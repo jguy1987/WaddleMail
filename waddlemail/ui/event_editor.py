@@ -30,6 +30,7 @@ from . import iconset
 from .attachment_bar import AttachmentBar
 from .recipients import RecipientEdit
 from .recurrence_dialog import RepeatPicker
+from .room_picker import RoomPicker
 from .render import quotable_html
 from .rich_editor import RichEditor
 
@@ -145,13 +146,17 @@ class EventEditor(QDialog):
                  schedule=None, me: str = "", row=None, start: dt.datetime | None = None,
                  end: dt.datetime | None = None, all_day: bool = False,
                  recurrence: dict | None = None, series: bool = False, tz: str = "UTC",
-                 parent=None):
-        """`series`: editing a whole repeating series (`row` is its first occurrence, as the
+                 rooms=None, parent=None):
+        """`rooms(kind, argument, done, failed)` fetches the organization's room lists / rooms
+        for the room picker (None: no room booking). `series`: editing a whole repeating series (`row` is its first occurrence, as the
         series master has it, and `recurrence` its pattern). A `row` that is one occurrence
         of a series (opened on its own) can't change how the series repeats."""
         super().__init__(parent)
         self.row = row
         self._schedule, self._me = schedule, me
+        self._fetch_rooms = rooms
+        self._rooms: list[tuple[str, str]] = []  # (name, address) of the rooms booked
+        self._room_text = ""                     # what the location said when they were picked
         self._body_changed = False
         self.had_pictures = False  # the loaded notes had pictures (saving may remove some)
         self.series, self.tz = series, tz
@@ -177,7 +182,19 @@ class EventEditor(QDialog):
         form.addRow("Attendees:", self.required)
         form.addRow("Optional:", self.optional)
         self.location = QLineEdit()
-        form.addRow("Location:", self.location)
+        self.rooms_button = QPushButton(iconset.load("door-open"), "Rooms…")
+        self.rooms_button.setToolTip("Book a meeting room (free at the meeting's time)")
+        self.rooms_button.clicked.connect(self.pick_rooms)
+        self.rooms_button.setVisible(rooms is not None)
+        where = QHBoxLayout()
+        where.addWidget(self.location, 1)
+        where.addWidget(self.rooms_button)
+        form.addRow("Location:", where)
+        self.room_note = QLabel()
+        self.room_note.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        self.room_note.setWordWrap(True)
+        self.room_note.hide()
+        form.addRow("", self.room_note)
 
         self.start_date, self.end_date = QDateEdit(), QDateEdit()
         self.start_time, self.end_time = QTimeEdit(), QTimeEdit()
@@ -335,11 +352,15 @@ class EventEditor(QDialog):
     def _load(self, row):
         self.title.setText(row["subject"] or "")
         people = json.loads(row["attendees"] or "[]")
+        self._rooms = [(n or a, a) for n, a, kind, _ in people if kind == "resource"]
+        people = [p for p in people if p[2] != "resource"]
         self.required.setText("; ".join(format_address(n, a) for n, a, kind, _ in people
                                         if kind != "optional"))
         self.optional.setText("; ".join(format_address(n, a) for n, a, kind, _ in people
                                         if kind == "optional"))
         self.location.setText(row["location"] or "")
+        self._room_text = self.location.text() if self._rooms else ""
+        self._show_rooms()
         start, end = event_span(row)
         self.all_day.setChecked(bool(row["all_day"]))
         self._set_times(start, end - dt.timedelta(days=1) if row["all_day"] else end)
@@ -447,9 +468,38 @@ class EventEditor(QDialog):
         return ([parseaddr(a) for a in self.required.addresses()],
                 [parseaddr(a) for a in self.optional.addresses()])
 
+    # -- rooms -------------------------------------------------------------------------------
+    def rooms(self) -> list[tuple[str, str]]:
+        return list(self._rooms)
+
+    def set_rooms(self, rooms: list[tuple[str, str]]) -> None:
+        """Book these rooms (replacing any): the location follows unless you wrote your own."""
+        names = ", ".join(n for n, _ in rooms)
+        if not self.location.text().strip() or self.location.text() == self._room_text:
+            self.location.setText(names)
+        self._room_text = names if rooms else ""
+        self._rooms = list(rooms)
+        self._show_rooms()
+        self._attendees_changed()
+
+    def _show_rooms(self):
+        self.room_note.setVisible(bool(self._rooms))
+        self.room_note.setText("Room booked: " + ", ".join(n for n, _ in self._rooms)
+                               + ". It is invited and answers like a person.")
+        self.rooms_button.setText("Rooms…" if not self._rooms else f"Rooms ({len(self._rooms)})…")
+
+    def pick_rooms(self):
+        if self._fetch_rooms is None:
+            return
+        start, end = self._start(), self._end()
+        dlg = RoomPicker(self._fetch_rooms, self._schedule, start, end, self._rooms,
+                         all_day=self.all_day.isChecked(), parent=self)
+        if dlg.exec() and (dlg.chosen() or dlg.none_chosen):
+            self.set_rooms(dlg.chosen())
+
     def _attendees_changed(self):
         req, opt = self.attendees()
-        meeting = bool(req or opt)
+        meeting = bool(req or opt or self._rooms)
         self.save_button.setText("Send" if meeting else "Save")
         what = "meeting" if meeting else "event"
         if self.series:
@@ -464,7 +514,7 @@ class EventEditor(QDialog):
             self._refresh_grid()
             return
         req, opt = self.attendees()
-        addresses = [a for a in [self._me] + [a for _, a in req + opt] if a]
+        addresses = [a for a in [self._me] + [a for _, a in req + opt + self._rooms] if a]
         day = self.sched_day.date().toPython()
         key = (tuple(addresses), day)
         if key == self._sched_key:
@@ -488,6 +538,7 @@ class EventEditor(QDialog):
         people = [("You", self._busy.get(self._me.lower()))] if self._me else []
         people += [(n or a, self._busy.get(a.lower())) for n, a in req]
         people += [(f"{n or a} (optional)", self._busy.get(a.lower())) for n, a in opt]
+        people += [(f"{n or a} (room)", self._busy.get(a.lower())) for n, a in self._rooms]
         start, end = self._start(), self._end()
         self.grid.set_data(self.sched_day.date().toPython(), people,
                            None if self.all_day.isChecked() else (start, end))
@@ -505,7 +556,8 @@ class EventEditor(QDialog):
 
     def find_free_time(self):
         busy = [b for _, b in [("You", self._busy.get(self._me.lower()))] +
-                [(a, self._busy.get(a.lower())) for _, a in sum(self.attendees(), [])] if b]
+                [(a, self._busy.get(a.lower()))
+                 for _, a in sum(self.attendees(), []) + self._rooms] if b]
         duration = max(self._end() - self._start(), dt.timedelta(minutes=30))
         found = find_free_time(busy, self._start() + dt.timedelta(minutes=30), duration,
                                strict=self.strict.isChecked())
@@ -538,7 +590,8 @@ class EventEditor(QDialog):
         return EventDraft(
             subject=self.title.text().strip(), start=start, end=end,
             all_day=self.all_day.isChecked(), location=self.location.text().strip(),
-            required=tuple(req), optional=tuple(opt), teams=self.teams.isChecked(),
+            required=tuple(req), optional=tuple(opt), rooms=tuple(self._rooms),
+            teams=self.teams.isChecked(),
             show_as=self.show_as.currentData(), categories=tuple(self.categories()),
             reminder=self.reminder.currentData(),
             **self._notes(),

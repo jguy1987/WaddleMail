@@ -17,6 +17,7 @@ header.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 from dataclasses import dataclass
 
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QTreeView, QWidget,
 )
 
+from ..categories import DEFAULT_COLOR, names as category_names, readable_on
 from ..store import recipients
 from . import dnd, iconset
 
@@ -173,6 +175,62 @@ def _dot(color: QColor, filled: bool) -> QIcon:
     return QIcon(pm)
 
 
+def _cats(r) -> list[str]:
+    """The category names of a message row (or conversation); [] for rows without any."""
+    try:
+        return category_names(r["categories"])
+    except (KeyError, IndexError, TypeError):
+        return []
+
+
+MAX_CHIPS = 3
+
+
+def chips_width(fm: QFontMetrics, names: list[str]) -> int:
+    """The room paint_chips() needs for the first few of `names`."""
+    shown = names[:MAX_CHIPS]
+    return sum(fm.horizontalAdvance(n) + 12 for n in shown) + 3 * len(shown) + \
+        (fm.horizontalAdvance(f"+{len(names) - MAX_CHIPS}") + 6 if len(names) > MAX_CHIPS else 0)
+
+
+def paint_chips(painter: QPainter, rect: QRect, names: list[str], colors: dict[str, str],
+                font: QFont) -> int:
+    """Coloured name tags, right-aligned in `rect` (clipped to what fits); returns the width
+    used, so what is beside them can leave that room."""
+    if not names:
+        return 0
+    painter.save()
+    small = QFont(font)
+    small.setBold(False)
+    small.setPointSizeF(max(small.pointSizeF() * 0.85, 6))
+    painter.setFont(small)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    fm = QFontMetrics(small)
+    shown, x = names[:MAX_CHIPS], rect.right()
+    h = min(rect.height() - 4, fm.height() + 2)
+    top = rect.center().y() - h // 2
+    if len(names) > MAX_CHIPS:
+        more = f"+{len(names) - MAX_CHIPS}"
+        w = fm.horizontalAdvance(more) + 6
+        x -= w
+        painter.setPen(QColor(128, 128, 128))
+        painter.drawText(QRect(x, top, w, h), Qt.AlignmentFlag.AlignCenter, more)
+    for name in reversed(shown):
+        w = fm.horizontalAdvance(name) + 12
+        if x - w < rect.left():
+            break
+        x -= w
+        color = QColor(colors.get(name, DEFAULT_COLOR))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRect(x, top, w, h), 4, 4)
+        painter.setPen(QColor(readable_on(color.name())))
+        painter.drawText(QRect(x, top, w, h), Qt.AlignmentFlag.AlignCenter, name)
+        x -= 3
+    painter.restore()
+    return rect.right() - x
+
+
 class Node:
     """A row: a date heading, a conversation, or a message. `row` holds the message's
     columns; for a conversation, a summary in the same shape (see _summary)."""
@@ -225,6 +283,7 @@ def _summary(msgs: list[dict], outgoing: bool) -> dict:
         else newest["importance"],
         "flag": "flagged" if "flagged" in flags else ("complete" if "complete" in flags else None),
         "size": sum(m["size"] or 0 for m in msgs), "count": len(msgs), "newest_id": newest["id"],
+        "categories": json.dumps(list(dict.fromkeys(n for m in by_date for n in _cats(m)))),
     }
 
 
@@ -235,6 +294,7 @@ class MessageModel(QAbstractItemModel):
         self._by_id: dict[str, Node] = {}
         self._by_key: dict[str, Node] = {}  # every node, by its key
         self.outgoing = False
+        self.colors: dict[str, str] = {}  # category name -> colour (the owner keeps it current)
         self.sort_column, self.sort_order = 0, Qt.SortOrder.DescendingOrder
         pal = QApplication.palette()
         self._accent = pal.color(QPalette.ColorRole.Highlight)
@@ -254,6 +314,11 @@ class MessageModel(QAbstractItemModel):
         }
         self._bold = QFont()
         self._bold.setBold(True)
+
+    def set_colors(self, colors: dict[str, str]) -> None:
+        """The category colours (kept in place: the delegate holds this same dict)."""
+        self.colors.clear()
+        self.colors.update(colors)
 
     # -- contents ---------------------------------------------------------
     def set_rows(self, rows, outgoing: bool, threaded: bool, grouped: bool) -> None:
@@ -537,10 +602,11 @@ class MessageModel(QAbstractItemModel):
         if key == "importance" and r["importance"] in ("high", "low"):
             return f"{r['importance'].capitalize()} importance"
         if key == "subject":
+            tags = ("Categories: " + ", ".join(_cats(r)) + "\n") if _cats(r) else ""
             if r.get("count"):
-                return (f"Conversation: {r['count']} messages, {r['unread_count']} unread\n"
-                        + (r["preview"] or ""))
-            return r["preview"] or None
+                return (tags + f"Conversation: {r['count']} messages, "
+                        f"{r['unread_count']} unread\n" + (r["preview"] or ""))
+            return (tags + (r["preview"] or "")) or None
         if key == "received" and r["received"]:
             t = _local(r["received"])
             if t is not None:
@@ -594,6 +660,7 @@ class RowDelegate(QStyledItemDelegate):
 
     ARROW = 18   # room for the conversation arrow
     INDENT = 22  # messages inside a conversation
+    colors: dict[str, str] | None = None  # category colours (the view sets the model's)
 
     def paint(self, painter, option, index):
         node = index.data(NODE_ROLE)
@@ -625,7 +692,15 @@ class RowDelegate(QStyledItemDelegate):
         count = f"{node.row['count']}" if node.kind == THREAD else ""
         fm = QFontMetrics(opt.font)
         count_w = fm.horizontalAdvance(count) + 8 if count else 0
-        elided = fm.elidedText(subject, Qt.TextElideMode.ElideRight, rect.width() - count_w)
+        cats = _cats(node.row)
+        chips_w = 0
+        if cats and self.colors is not None:  # coloured tags at the cell's right edge
+            chips_w = min(chips_width(fm, cats), rect.width() // 2)
+            paint_chips(painter, QRect(rect.right() - chips_w, rect.top(), chips_w,
+                                       rect.height()), cats, self.colors, opt.font)
+            chips_w += 6
+        elided = fm.elidedText(subject, Qt.TextElideMode.ElideRight,
+                               rect.width() - count_w - chips_w)
         painter.setFont(opt.font)
         painter.setPen(text)
         painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
@@ -769,6 +844,11 @@ class CompactDelegate(QStyledItemDelegate):
             painter.drawText(QRect(x, bottom.top(), w, bottom.height()),
                              Qt.AlignmentFlag.AlignCenter, count)
             x -= 6
+        cats = _cats(r)
+        if cats:  # coloured tags beside the icons, at most a third of the line
+            room = min(chips_width(QFontMetrics(small), cats), (x - bottom.left()) // 3)
+            x -= paint_chips(painter, QRect(x - room, bottom.top(), room, bottom.height()),
+                             cats, self.model.colors, base) + 4
         subject_rect = QRect(bottom.left(), bottom.top(), x - bottom.left() - 4, bottom.height())
         painter.setFont(bold)
         painter.setPen(accent if unread else text)
@@ -810,6 +890,7 @@ class MessageListView(QTreeView):
         self.setSortingEnabled(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         self._row_delegate = RowDelegate(self)
+        self._row_delegate.colors = self.model_.colors
         self.setItemDelegate(self._row_delegate)
         self.doubleClicked.connect(self._on_double_clicked)
         # Drag messages onto a folder in the folder pane (Ctrl while dropping: copy).
