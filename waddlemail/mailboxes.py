@@ -65,7 +65,9 @@ class MailboxManager:
 
     def _make(self, r) -> Mailbox:
         account_id = r["account_id"]
-        graph = GraphClient(lambda: self.auth.get_token(account_id), user=r["address"])
+        graph = GraphClient(lambda: self.auth.get_token(account_id), user=r["address"],
+                            scoped_token=lambda scopes: self.auth.get_token(account_id,
+                                                                            scopes=scopes))
         sync = SyncEngine(self.store, graph, r["id"])
         sync.progress = lambda text: self.progress(text) if self.progress else None
         bodies = BodyService(self.store, graph)

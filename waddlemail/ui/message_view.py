@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import os
+import tempfile
 
-from PySide6.QtCore import QDate, QDateTime, QLocale, QSize, Qt, QTime, Signal
+from PySide6.QtCore import QDate, QDateTime, QLocale, QSize, Qt, QTime, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -45,12 +47,50 @@ def make_reader(parent=None) -> QWebEngineView:
     """No JavaScript, no plugins; the CSP in render.py blocks remote content by default."""
     reader = QWebEngineView(parent)
     reader.setPage(ReaderPage(reader))
+    reader._big_page = None
     s = reader.settings()
     s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
     s.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, False)
     s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False)
     s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
     return reader
+
+
+# QWebEngineView.setHtml() shows nothing at all above 2 MB (the page travels in a data: URL).
+# A long conversation whose pictures are in every quoted reply goes past that, so a page this
+# big is loaded from a file instead.
+SET_HTML_LIMIT = 1_500_000
+
+
+def show_html(reader: QWebEngineView, page: str, remote_images: bool = False) -> None:
+    """Show `page` in the reader, however big it is."""
+    if len(page) < SET_HTML_LIMIT:
+        reader.setHtml(page)
+        return
+    old = getattr(reader, "_big_page", None)
+    fd, path = tempfile.mkstemp(prefix="waddlemail-", suffix=".html")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(page)
+    reader._big_page = path
+    # (a page from a file may only reach remote pictures if this is on; the CSP still decides)
+    reader.settings().setAttribute(
+        QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, remote_images)
+    reader.load(QUrl.fromLocalFile(path))
+    if old:
+        try:
+            os.unlink(old)
+        except OSError:
+            pass
+
+
+def _forget_big_page(reader: QWebEngineView) -> None:
+    path = getattr(reader, "_big_page", None)
+    reader._big_page = None
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _person(name: str, addr: str) -> str:
@@ -306,6 +346,7 @@ class MessageView(QWidget):
         self.invite.forget()
         self.header.hide()
         self._line.hide()
+        _forget_big_page(self.reader)
         self.reader.setHtml(placeholder(text))
 
     def show_message(self, row) -> None:
@@ -317,6 +358,7 @@ class MessageView(QWidget):
         self.header.show_message(row)
         self.header.show()
         self._line.show()
+        _forget_big_page(self.reader)
         self.reader.setHtml(placeholder("Loading…"))
 
     def set_body(self, content_type: str, content: str, remote_images: bool) -> None:
@@ -333,7 +375,7 @@ class MessageView(QWidget):
 
     def rerender(self, remote_images: bool) -> None:
         if self._body:
-            self.reader.setHtml(render_body(*self._body, remote_images))
+            show_html(self.reader, render_body(*self._body, remote_images), remote_images)
 
 
 class MessageWindow(QMainWindow):
@@ -423,4 +465,5 @@ class MessageWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.closed = True
+        _forget_big_page(self.view.reader)
         super().closeEvent(event)

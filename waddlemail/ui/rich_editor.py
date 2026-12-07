@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRect, QRectF, QSize, Qt, QUrl
 from PySide6.QtGui import (
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..inline import data_uri
+from ..linkify import trim_url
 from . import iconset
 
 SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72]
@@ -30,7 +32,9 @@ MAX_PICTURE = 10 * 1024 * 1024       # bigger ones should be attached instead
 PICTURE_FILES = "Pictures (*.png *.jpg *.jpeg *.gif *.bmp *.webp)"
 HANDLE = 8                           # the corner handles of a selected picture, in pixels
 MIN_PICTURE = 16
-
+# an address typed or pasted as text: http(s)://... or www....
+_TYPED_URL = re.compile(r"(?:https?://|www\.)[^\s<>\"']+", re.I)
+LINK_COLOR = "#0563c1"
 
 def is_picture(path: str) -> bool:
     kind, _ = mimetypes.guess_type(path)
@@ -255,6 +259,67 @@ class _Edit(QTextEdit):
         if ok:
             self.resize_picture(pos, width)
 
+    # -- web addresses become links as you type or paste them ---------------------------------
+    def autolink(self, start: int, end: int) -> None:
+        """Make the web addresses between document positions `start` and `end` links (those
+        that already are one stay as they are). One undo step with whatever made them."""
+        doc = self.document()
+        block = doc.findBlock(start)
+        found: list[tuple[int, int, str]] = []
+        while block.isValid() and block.position() <= end:
+            text = block.text()
+            for m in _TYPED_URL.finditer(text):
+                url = trim_url(m.group(0))
+                if not re.sub(r"^(?:https?://|www\.)", "", url, flags=re.I):
+                    continue
+                a, b = block.position() + m.start(), block.position() + m.start() + len(url)
+                if b > start and a < end:
+                    found.append((a, b, url))
+            block = block.next()
+        for a, b, url in found:
+            c = QTextCursor(doc)
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.MoveMode.KeepAnchor)
+            if c.charFormat().isAnchor():
+                continue
+            fmt = QTextCharFormat()
+            fmt.setAnchor(True)
+            fmt.setAnchorHref(url if url.lower().startswith("http") else "https://" + url)
+            fmt.setForeground(QColor(LINK_COLOR))
+            fmt.setFontUnderline(True)
+            c.joinPreviousEditBlock()
+            c.mergeCharFormat(fmt)
+            c.endEditBlock()
+
+    def keyPressEvent(self, event):
+        super().keyPressEvent(event)
+        if self._owner.is_plain() or self.isReadOnly():
+            return
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter,
+                           Qt.Key.Key_Tab):
+            # the word just finished: the line it was on, up to the key that finished it
+            c = self.textCursor()
+            if c.hasSelection():
+                return
+            end = c.position() - 1
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                c.movePosition(QTextCursor.MoveOperation.PreviousBlock)
+                c.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+                end = c.position()
+            start = c.block().position()
+            if end > start:
+                self.autolink(start, end)
+                # what is typed next must not carry on the link
+                cur = self.textCursor()
+                if cur.charFormat().isAnchor():
+                    fmt = cur.charFormat()
+                    for prop in (QTextCharFormat.Property.AnchorHref,
+                                 QTextCharFormat.Property.IsAnchor,
+                                 QTextCharFormat.Property.TextUnderlineStyle,
+                                 QTextCharFormat.Property.ForegroundBrush):
+                        fmt.clearProperty(prop)
+                    self.setCurrentCharFormat(fmt)
+
     def canInsertFromMimeData(self, source) -> bool:
         if not self._owner.is_plain() and (source.hasImage() or self._pictures(source)):
             return True
@@ -276,7 +341,10 @@ class _Edit(QTextEdit):
                     image.save(buf, "PNG")
                     self._owner.insert_picture(bytes(data), "image/png")
                     return
+        before = self.textCursor().selectionStart()
         super().insertFromMimeData(source)
+        if not self._owner.is_plain():
+            self.autolink(before, self.textCursor().position())
 
     @staticmethod
     def _pictures(source) -> list[str]:
@@ -411,13 +479,23 @@ class RichEditor(QWidget):
         return self.edit.toPlainText()
 
     # -- formatting ------------------------------------------------------------------------
+    @staticmethod
+    def _inside_word(cursor: QTextCursor) -> bool:
+        """The cursor is between two letters or digits, not at the edge of a word."""
+        text, i = cursor.block().text(), cursor.positionInBlock()
+        return 0 < i < len(text) and text[i - 1].isalnum() and text[i].isalnum()
+
     def _merge(self, change):
+        """Apply a format to the selection. With none, to the word the cursor is inside (as
+        Word does), else only to what is typed next: turning bold off after typing a bold
+        word must not un-bold the word just typed."""
         fmt = QTextCharFormat()
         change(fmt)
         cursor = self.edit.textCursor()
-        if not cursor.hasSelection():
+        if not cursor.hasSelection() and self._inside_word(cursor):
             cursor.select(QTextCursor.SelectionType.WordUnderCursor)
-        cursor.mergeCharFormat(fmt)
+        if cursor.hasSelection():
+            cursor.mergeCharFormat(fmt)
         self.edit.mergeCurrentCharFormat(fmt)
         self.edit.setFocus()
 

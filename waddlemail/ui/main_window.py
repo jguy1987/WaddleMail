@@ -25,6 +25,8 @@ from .. import __version__, desktop, graph
 from ..attachments import Attachment, file_name, reconcile, reconcile_inline, unique_path
 from ..calendars import event_row as calendar_event_row
 from ..calendars import event_span
+from ..categories import names as category_names
+from ..categories import should_add
 from ..contacts import format_address, personal_row, removal_payload, suggestions
 from ..graph import NO_SUBFOLDERS
 from ..invites import Invite, parse_invite
@@ -42,10 +44,11 @@ from ..tasks import TaskDraft, quick_due
 from . import iconset
 from .contacts_view import ContactsView
 from .calendar_view import CalendarPage
+from .category_dialog import CategoriesDialog
 from .compose_window import ComposeWindow
 from .account_setup import M365, AddAccountDialog, WelcomeWizard
 from .dialogs import SharedMailboxDialog
-from .event_editor import EventEditor
+from .event_editor import EventEditor, color_icon
 from .reminders import ReminderService, ReminderWindow
 from .folder_pane import FavoritesPane, FolderPane
 from .folder_picker import TOP, FolderPicker
@@ -91,6 +94,34 @@ class Worker(QRunnable):
         self.signals.done.emit(result)
 
 
+class _CategoryHost:
+    """What the Categories dialog asks of the window (see category_dialog)."""
+
+    def __init__(self, win):
+        self.win, self.dialog = win, None
+
+    def colors(self) -> dict[str, str]:
+        return self.win.store.category_colors()
+
+    def _done(self, done):
+        def finished(error):
+            done(error)
+        return finished
+
+    def create(self, name, preset, done):
+        self.win._category_job(lambda box: box.graph.create_category(name, preset), done)
+
+    def recolor(self, name, preset, done):
+        self.win._category_job(lambda box: box.graph.update_category(name, preset), done)
+
+    def delete(self, name, done):
+        self.win._category_job(lambda box: box.graph.delete_category(name), done)
+
+    def rename(self, old, new, preset, done):
+        self.win._category_job(lambda box: self.win.rename_category(box, old, new, preset),
+                               done)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, store: Store, mailboxes: MailboxManager, settings: Settings):
         super().__init__()
@@ -111,6 +142,7 @@ class MainWindow(QMainWindow):
         self._search_note = ""
         self._search_gen = 0
         self._pending_search: tuple[str, str] | None = None
+        self._room_cache: dict[tuple, list] = {}  # rooms and room lists, per account
 
         self.setWindowTitle("WaddleMail")
         self.resize(1200, 760)
@@ -234,6 +266,8 @@ class MainWindow(QMainWindow):
         tp.editRequested.connect(self.edit_task)
         tp.completeRequested.connect(self.complete_tasks)
         tp.dueRequested.connect(self.set_task_due)
+        tp.categoryRequested.connect(self.set_task_category)
+        tp.manageCategoriesRequested.connect(self.manage_categories)
         tp.deleteRequested.connect(self.delete_tasks)
         tp.openEmailRequested.connect(self.open_task_email)
         tp.refreshRequested.connect(self.refresh_tasks)
@@ -365,14 +399,13 @@ class MainWindow(QMainWindow):
             self._sync_all_folders()
             if not mailboxes.all():
                 return None, None, []
-            first = mailboxes.all()[0]
-            inbox = self.store.well_known_folder(first.id, "inbox")
+            first, inbox = self._startup_folder()
             error, new = None, []
             if inbox:
                 try:
                     new = first.sync.sync_folder(inbox).new_ids
                 except Exception as exc:  # offline: still show what's stored locally
-                    log.warning("inbox sync failed: %s", exc)
+                    log.warning("first folder sync failed: %s", exc)
                     error = str(exc)
             return inbox, error, new
 
@@ -387,6 +420,16 @@ class MainWindow(QMainWindow):
         self._syncing = True
         self._run(job, self._initial_sync_done, on_failed=failed,
                   activity="Signing in…" if sign_in is not None else "Connecting…")
+
+    def _startup_folder(self):
+        """(mailbox, folder id) the view starts on: the top favorite, whatever folder of
+        whichever mailbox; with no favorites, the first mailbox's Inbox."""
+        top = next((r["id"] for r in self.store.favorite_folders()
+                    if self.mailboxes.for_folder(r["id"]) is not None), None)
+        if top:
+            return self.mailboxes.for_folder(top), top
+        first = self.mailboxes.all()[0]
+        return first, self.store.well_known_folder(first.id, "inbox")
 
     def _sync_all_folders(self):
         """Send queued changes and refresh every mailbox's folder list and counts (worker
@@ -406,8 +449,12 @@ class MainWindow(QMainWindow):
         self._started = True
         inbox_id, error, new = payload
         self._populate_folders()
-        if inbox_id:
-            self.folder_tree.select_folder(inbox_id)  # the sync this starts is skipped below
+        if inbox_id:  # (the sync this starts is skipped below)
+            favorites = self.store.favorite_folders()
+            if favorites and favorites[0]["id"] == inbox_id:
+                self.favorites.select_folder(inbox_id)  # the top favorite, in its own box
+            else:
+                self.folder_tree.select_folder(inbox_id)
         self._syncing = False
         if error:
             self.statusBar().showMessage(f"Couldn't sync, showing stored mail: {error}", 10_000)
@@ -704,6 +751,7 @@ class MainWindow(QMainWindow):
     def _refresh_messages(self):
         if not self._current_folder:
             return
+        self.msg_list.model_.set_colors(self.store.category_colors())
         words = self.filter_bar.search_text()
         hits = self._server_hits.get((self._current_folder, words)) if words else None
         rows = self.store.list_messages(self._current_folder, since=self._list_cutoff(),
@@ -1577,6 +1625,126 @@ class MainWindow(QMainWindow):
         flag_them = any(r and r["flag"] != "flagged" for r in rows)
         self.set_flag(ids, "flagged" if flag_them else "notFlagged")
 
+    # -- categories -------------------------------------------------------
+    def _fill_category_menu(self):
+        """The Categorize menu: each category, ticked when every selected message is in it."""
+        menu = self.category_menu
+        menu.clear()
+        ids = self.msg_list.selected_ids()
+        rows = [self.store.message_row(i) for i in ids]
+        have = [category_names(r["categories"]) for r in rows if r is not None]
+        colors = self.store.category_colors()
+        for name, color in colors.items():
+            act = menu.addAction(color_icon(color), name)
+            act.setCheckable(True)
+            act.setChecked(bool(have) and all(name in h for h in have))
+            act.setEnabled(bool(have))
+            act.triggered.connect(lambda _=False, n=name: self.categorize(self.msg_list
+                                                                          .selected_ids(), n))
+        if colors:
+            menu.addSeparator()
+        clear = menu.addAction("&Clear categories", lambda: self.categorize(
+            self.msg_list.selected_ids(), None))
+        clear.setEnabled(any(have))
+        menu.addAction("&Manage categories…", self.manage_categories)
+
+    def categorize(self, ids: list[str], name: str | None):
+        """Put messages in a category (out of it, when they all are already); `name` None
+        takes them out of every category."""
+        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
+        if box is None or not ids:
+            return
+        rows = [r for r in map(self.store.message_row, ids) if r is not None]
+        have = [category_names(r["categories"]) for r in rows]
+        if name is None:
+            changed = []
+            for r, h in zip(rows, have):
+                changed += self.store.set_message_categories(box.id, [r["id"]], remove=h)
+        elif should_add(have, name):
+            changed = self.store.set_message_categories(box.id, ids, add=[name])
+        else:
+            changed = self.store.set_message_categories(box.id, ids, remove=[name])
+        self._local_change(changed)
+
+    def set_task_category(self, ids: list[str], name: str, on: bool):
+        for task_id in ids:
+            r = self.store.task(task_id)
+            if r is None:
+                continue
+            cats = json.loads(r["categories"] or "[]")
+            new = ([*cats, name] if name not in cats else cats) if on else \
+                [c for c in cats if c != name]
+            if new != cats:
+                self._task_changes([task_id], {"categories": new}, {"categories": json.dumps(new)})
+
+    def manage_categories(self):
+        """Add, recolour, rename and delete categories (they are Outlook's, on the server)."""
+        if not self._calendar_boxes():
+            self.statusBar().showMessage("Sign in first", 4000)
+            return
+        host = _CategoryHost(self)
+        dlg = CategoriesDialog(host, self)
+        host.dialog = dlg
+        dlg.exec()
+        host.dialog = None
+
+    def _category_job(self, work, done):
+        """`work(box)` on every account (worker thread), then categories, mail, calendar and
+        tasks are shown as they are; `done(error or None)`."""
+        boxes = self._calendar_boxes()
+
+        def job():
+            errors = []
+            for box in boxes:
+                try:
+                    work(box)
+                except Exception as exc:
+                    log.warning("categories for %s: %s", box.display_name, exc)
+                    errors.append(f"{box.display_name}: {exc}")
+                try:
+                    box.calendar.sync_calendars()  # (the categories, as they are now)
+                    box.sync.send_changes()
+                except Exception as exc:
+                    log.info("categories not refreshed for %s: %s", box.display_name, exc)
+            return "; ".join(errors) or None
+
+        def finished(error):
+            self._refresh_messages()
+            self.refresh_calendar()
+            self.refresh_tasks()
+            self.status.refresh()
+            done(error)
+
+        self._run(job, finished, activity="Changing categories…",
+                  on_failed=lambda msg: finished(msg))
+
+    def rename_category(self, box, old: str, new: str, preset: str) -> None:
+        """Worker thread: make `new`, move what WaddleMail has of `old` into it, drop `old`.
+        Anything further back stays with the old name (Outlook can't rename)."""
+        try:
+            box.graph.create_category(new, preset)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 409:  # (409: it is there already)
+                raise
+        mine = [b for b in self.mailboxes.all() if b.account_id == box.account_id]
+        for b in mine:
+            ids = self.store.messages_in_category(b.id, old)
+            self.store.set_message_categories(b.id, ids, add=[new], remove=[old])
+        box.sync.send_changes()
+        for r in self.store.events_in_category(box.account_id, old):
+            cats = [new if c == old else c for c in json.loads(r["categories"] or "[]")]
+            try:
+                box.graph.save_event({"categories": cats}, r["id"])
+            except Exception as exc:  # (an event you can't change keeps the old name)
+                log.info("event %s not moved to %s: %s", r["id"], new, exc)
+        for r in self.store.tasks_in_category(box.account_id, old):
+            cats = [new if c == old else c for c in json.loads(r["categories"] or "[]")]
+            try:
+                box.tasks.update(r["list_id"], r["id"], {"categories": cats})
+            except Exception as exc:
+                log.info("task %s not moved to %s: %s", r["id"], new, exc)
+        box.graph.delete_category(old)
+
     def _local_change(self, changed: list[str]):
         """Show a local read/flag change at once; it goes to the server shortly after."""
         if not changed:
@@ -1882,6 +2050,11 @@ class MainWindow(QMainWindow):
             "Toggle &flag", lambda: self._toggle_flag(sel()), "S", icon="flag")
         self.act_flag_complete = self._list_action(
             "Mark flag &complete", lambda: self.set_flag(sel(), "complete"), icon="check")
+        self.category_menu = QMenu("Cate&gorize", self)
+        self.category_menu.aboutToShow.connect(self._fill_category_menu)
+        self.act_categorize = QAction(iconset.load("tag"), "Cate&gorize", self)
+        self.act_categorize.setMenu(self.category_menu)
+        self.msg_list.addAction(self.act_categorize)
         self.msg_list.addAction(self._separator())
         self.act_move = self._list_action(
             "Mo&ve to folder…", lambda: self.move_messages(sel()), "Ctrl+Shift+V",
@@ -2049,6 +2222,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.act_select_all)
         edit_menu.addAction(self.act_focus_filter)
         edit_menu.addSeparator()
+        edit_menu.addAction(self._themed("Cate&gories…", "tag", self.manage_categories))
         edit_menu.addAction(self._action("&Preferences…", self.show_preferences, "Ctrl+,"))
 
         view_menu = mb.addMenu("&View")
@@ -2078,6 +2252,7 @@ class MainWindow(QMainWindow):
         msg_menu.addSeparator()
         msg_menu.addAction(self.act_toggle_flag)
         msg_menu.addAction(self.act_flag_complete)
+        msg_menu.addAction(self.act_categorize)
         msg_menu.addSeparator()
         msg_menu.addAction(self.act_move)
         msg_menu.addAction(self.act_copy_to)
@@ -2500,9 +2675,34 @@ class MainWindow(QMainWindow):
             self._run(lambda: box.graph.schedule(addresses, utc(start), utc(end)), done,
                       activity="Checking availability…")
 
+        def fetch_rooms(kind, argument, done, failed):
+            """The organization's room lists / rooms for the room picker (asked once each)."""
+            if box is None:
+                failed("Sign in first.")
+                return
+            key = (box.account_id, kind, argument)
+            if key in self._room_cache:
+                done(self._room_cache[key])
+                return
+
+            def job():
+                return box.graph.room_lists() if kind == "lists" else box.graph.rooms(argument)
+
+            def got(items):
+                self._room_cache[key] = items
+                done(items)
+
+            def problem(msg):
+                if "403" in msg or "401" in msg or "Authorization" in msg:
+                    msg = ("this account can't list rooms (personal accounts have none, and "
+                           "an administrator may have turned it off).")
+                failed(msg)
+
+            self._run(job, got, on_failed=problem, activity="Getting rooms…")
+
         dlg = EventEditor(self.store.calendar_rows(), self.store.category_colors(),
                           suggestions(self.store), schedule, me, row=row, parent=self,
-                          tz=self._time_zone(), **kwargs)
+                          tz=self._time_zone(), rooms=fetch_rooms, **kwargs)
         if row is not None and box is not None:  # the full notes (the list has a preview)
             event_id = row["id"]
 

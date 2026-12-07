@@ -16,7 +16,7 @@ _SKIP = {"a", "script", "style", "title", "textarea"}
 _PAIRS = {")": "(", "]": "["}
 
 
-def _trim(url: str) -> str:
+def trim_url(url: str) -> str:
     """Drop sentence punctuation and unbalanced closing brackets from the end of a match."""
     while url:
         last = url[-1]
@@ -30,7 +30,7 @@ def _trim(url: str) -> str:
 
 
 def _link(match: re.Match) -> str:
-    url = _trim(match.group(0))
+    url = trim_url(match.group(0))
     if not re.sub(r"^https?://", "", url, flags=re.I):  # nothing after the scheme
         return match.group(0)
     return f'<a href="{url}" rel="noopener noreferrer">{url}</a>' + match.group(0)[len(url):]

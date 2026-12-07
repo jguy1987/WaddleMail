@@ -29,6 +29,7 @@ Claude to help me build one.
   Right-click a favorite to move it up or down or remove it; Del removes it from the Favorites
   (the folder stays). Drag the line between the box and the folders to make it taller or
   shorter, and the line beside them to make both wider; both are remembered.
+  WaddleMail opens on the top favorite (the first in the box), or the Inbox when there are none.
 - Folder pane in Outlook order: Inbox, Drafts, Sent Items, Deleted Items, Junk Email, Archive,
   Outbox, then other folders A-Z (subfolders A-Z). Each default folder has its own icon; unread
   counts are right-aligned (Drafts/Outbox show how many items they hold), and a collapsed folder
@@ -105,6 +106,15 @@ Claude to help me build one.
   compact two-line rows with a Sort button. The pane shows a header (subject, sender, To/Cc,
   date) above the body. Mail shown there is marked read, immediately or after a delay
   (Preferences > Mail), or not at all. With the pane off, selecting doesn't mark anything read.
+- **Categories** (Edit > Categories…): your Outlook colour categories, shared by mail, meetings
+  and tasks. Add, recolour (the 25 Outlook colours), rename and delete them there. Right-click
+  mail > Categorize (or the Message menu) ticks a category on or off for the selected messages;
+  they show as coloured tags in the list, are searched by the quick filter, and are sent to the
+  server like read/flag changes (offline too). Tasks have the same in their right-click menu, and
+  the event and task editors pick from them; meetings are coloured by their first category.
+  Outlook can't rename a category, so a rename makes the new one, moves the mail, meetings and
+  tasks WaddleMail has downloaded into it and removes the old one. Changing the list asks for
+  the `MailboxSettings.ReadWrite` permission the first time (the browser's consent page).
 - **Double-click** (or Enter) opens a message in its own window and marks it read; Esc closes it.
 - Read/flag changes show at once and are queued locally, then sent to the server (also when
   offline: they go out on the next successful sync). If the server refuses one, for example in a
@@ -113,9 +123,13 @@ Claude to help me build one.
 - **Writing mail** (New Mail, Reply Ctrl+R, Reply all Ctrl+Shift+R, Forward Ctrl+F, in the
   main window and in a message's own window) opens a compose window:
   - From (with several accounts), To, Cc and Bcc (shown on demand; a reply all shows Cc when
-    it has some), Subject, all completing names like the contacts.
+    it has some), Subject, all completing names like the contacts. The list puts names or
+    addresses that start with what you typed first, and within them the people you write to
+    most (what you sent, replies counting double); **Tab** fills in the highlighted one, or the
+    first.
   - A WYSIWYG body on a white page: font, size, bold/italic/underline/strikethrough, colour,
     highlight, bullets and numbering, indent, alignment, link (Ctrl+K), clear formatting.
+    Web addresses typed or pasted (http://, https://, www.) become links when the word ends.
     **Plain text** switches the message to text only (formatting is dropped).
   - **Pictures in the body**: Insert picture on the formatting bar, paste one (a screenshot,
     say), or drop picture files on the body (other files dropped there are attached).
@@ -193,6 +207,13 @@ Claude to help me build one.
     becomes Send and Exchange sends the invitations; changes send updates. Attachments and
     pictures go on first, so the invitation or update carries them: a new meeting is created,
     given its files, then its attendees are invited.
+  - **Rooms**: the Rooms… button beside Location lists the organization's rooms (by room list
+    or all), with seats, building and floor, equipment, and whether each is free at the
+    meeting's time; filter by words and size, or show only the free ones, pick one or more and
+    Book. A room is invited as a resource (it accepts or declines like a person), is put in the
+    Location, shows in the Scheduling grid, and is kept when the event is opened again.
+    Needs the `Place.Read.All` permission, asked for the first time you open the list (work
+    and school accounts only).
   - **Scheduling**: everyone's free/busy for the day (getSchedule) in a grid next to the
     meeting; click a time to move the meeting there, or **Find next free time** for the
     first slot (weekdays 8:00-18:00) all attendees are free, optionally avoiding tentative.
@@ -347,7 +368,9 @@ In the Entra admin center (entra.microsoft.com) > App registrations > New regist
    `Mail.ReadWrite.Shared` (shared mailboxes and folders), `Mail.Send` (sending), `Contacts.ReadWrite` (contacts and
    contact groups), `User.ReadBasic.All` (the organization directory), `Calendars.ReadWrite`
    (calendar, meetings, free/busy), `MailboxSettings.Read` (your categories and colours) and
-   `Tasks.ReadWrite` (Microsoft To Do);
+   `Tasks.ReadWrite` (Microsoft To Do); two more are asked for only when used (add them to the
+   registration too): `MailboxSettings.ReadWrite` (changing categories) and `Place.Read.All`
+   (listing rooms);
    none needs admin consent. Existing users are asked to consent once more after upgrading. Sending and events will
    need `Mail.Send` and `Calendars.ReadWrite` (add them to `SCOPES` in `config.py` as well). In your
    own tenant you can click "Grant admin consent" so users never see a prompt.
@@ -400,6 +423,8 @@ waddlemail/contacts.py     contacts/directory/contact group sync, To/Cc suggesti
 waddlemail/tasks.py        Microsoft To Do: lists and tasks, due groups, follow-up dates, sync
 waddlemail/calendars.py    calendars, events, categories, free/busy, layout and free-time search
 waddlemail/invites.py      meeting invitations in the mailbox: reading them, your answer
+waddlemail/rooms.py        meeting rooms: parsing, filtering, availability
+waddlemail/categories.py   colour categories: Outlook's presets, names, rules
 waddlemail/compose.py      replies: recipients, subjects, quoted header; the message to send
 waddlemail/outbox.py       sending (directly or through a draft), and the Outbox
 waddlemail/attachments.py  attachments being written (reconcile an item's with the list); safe names to save
@@ -427,7 +452,9 @@ waddlemail/ui/contacts_view.py  the Contacts page
 waddlemail/ui/tasks_view.py  the Tasks page (To-Do List)
 waddlemail/ui/task_editor.py  the task editor
 waddlemail/ui/contact_dialogs.py  contact editor (with photo), contact group editor, avatars
-waddlemail/ui/recipients.py  To/Cc field with name completion
+waddlemail/ui/recipients.py  To/Cc field with name completion (ranked; Tab fills in)
+waddlemail/ui/room_picker.py  the "Book a room" dialog
+waddlemail/ui/category_dialog.py  the Categories dialog
 waddlemail/ui/iconset.py   loads and tints the bundled Lucide SVGs (icons/)
 ```
 

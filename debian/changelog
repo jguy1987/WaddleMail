@@ -1,3 +1,17 @@
+waddlemail (1.1.0) unstable; urgency=medium
+
+  * Tab completes the address being typed in To, Cc and Bcc; the list is ranked, best match and
+    most contacted first.
+  * Rooms: book a meeting room from the event editor (seats, building, equipment, free at that time).
+  * Colour categories on mail, meetings and tasks: add, recolour, rename and delete them (Edit >
+    Categories).
+  * The view starts on the top favorite.
+  * Web addresses become links as you type or paste them.
+  * Fixed: a long conversation whose pictures repeat in every reply no longer shows a blank message.
+  * Fixed: turning bold (or italic, underline) off after typing no longer changes the word just typed.
+
+ -- John Mish <jmish1987@gmail.com>  Thu, 03 Dec 2026 14:00:00 +0000
+
 waddlemail (1.0.3) unstable; urgency=medium
 
   * A draft opens for editing (double-click or Enter in Drafts); saving or sending updates it (#4).

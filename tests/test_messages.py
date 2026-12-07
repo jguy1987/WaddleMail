@@ -1,7 +1,7 @@
 """Message fields, filtered listing, and queued read/flag changes (no network)."""
 from __future__ import annotations
 
-from waddlemail.graph import GraphClient, GraphError
+from waddlemail.graph import DELTA_QUERY_VERSION, GraphClient, GraphError
 from waddlemail.store import Store, recipients
 from waddlemail.sync import SyncEngine
 
@@ -229,7 +229,7 @@ def test_cursors_are_remade_once_when_the_query_changes(tmp_path):
     st.set_state("delta_query", "1")  # made by the version with the refused "or" filter
     st.conn.commit()
     st2 = Store(tmp_path / "m.db")
-    assert st2.get_state("delta:F") is None and st2.get_state("delta_query") == "2"
+    assert st2.get_state("delta:F") is None and st2.get_state("delta_query") == DELTA_QUERY_VERSION
     assert st2.message_row("m1") is not None  # mail stays; only the cursor goes
     st2.set_state("delta:F", "NEW")
     assert Store(tmp_path / "m.db").get_state("delta:F") == "NEW"  # only once

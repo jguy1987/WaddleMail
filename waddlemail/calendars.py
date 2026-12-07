@@ -206,6 +206,7 @@ class EventDraft:
     location: str = ""
     required: tuple = ()          # (name, address) pairs
     optional: tuple = ()
+    rooms: tuple = ()             # (name, address) of the rooms booked: invited as resources
     teams: bool = False
     show_as: str = "busy"
     categories: tuple = ()
@@ -235,9 +236,13 @@ class EventDraft:
         out = {
             "subject": self.subject, **when, "isAllDay": self.all_day,
             "location": {"displayName": self.location},
+            "locations": [{"displayName": n or a, "locationEmailAddress": a,
+                           "locationType": "conferenceRoom"} for n, a in self.rooms]
+            or ([{"displayName": self.location}] if self.location else []),
             "attendees": [{"emailAddress": {"name": n or a, "address": a}, "type": kind}
                           for kind, people in (("required", self.required),
-                                               ("optional", self.optional))
+                                               ("optional", self.optional),
+                                               ("resource", self.rooms))
                           for n, a in people],
             "showAs": self.show_as, "categories": list(self.categories),
             "isReminderOn": self.reminder is not None,

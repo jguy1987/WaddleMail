@@ -101,16 +101,24 @@ class Authenticator:
             return accounts[0] if accounts else None
         return next((a for a in accounts if a["home_account_id"] == account_id), None)
 
-    def get_token(self, account_id: str | None = None, interactive: bool = True) -> str:
-        """Token for one account (default: the first). Opens the browser if it must."""
+    def get_token(self, account_id: str | None = None, interactive: bool = True,
+                  scopes: list[str] | None = None) -> str:
+        """Token for one account (default: the first). Opens the browser if it must.
+
+        `scopes`: extra permissions a feature needs only when it is used (rooms, editing
+        categories), asked for the first time it is: the browser then shows the consent page.
+        Without them, the permissions every feature shares (config.SCOPES) are used."""
         with self._lock:
             result = None
             account = self._account(account_id)
+            wanted = scopes or self.scopes
             if account:
-                result = self._app.acquire_token_silent(self.scopes, account=account)
-            if not result and interactive:
+                result = self._app.acquire_token_silent(wanted, account=account)
+            # (an answer with an error: for extra scopes, that they weren't granted yet)
+            need_consent = scopes and not (result and "access_token" in result)
+            if (not result or need_consent) and interactive:
                 hint = account["username"] if account else None
-                result = self._app.acquire_token_interactive(self.scopes, login_hint=hint)
+                result = self._app.acquire_token_interactive(wanted, login_hint=hint)
             self._persist()
         if not result or "access_token" not in result:
             detail = (result or {}).get("error_description", "sign-in required")
