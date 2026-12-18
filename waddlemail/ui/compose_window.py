@@ -5,7 +5,8 @@ body that can switch to plain text. A reply or forward starts with the cursor at
 then your signature, then a line and Outlook's header block (From / Sent / To / Cc / Subject)
 over the original message. "Insert signature" puts the signature just above the quoted text
 (at the end of a new message). Pictures can be inserted, pasted, or dropped on the body;
-other files dropped anywhere are attached.
+other files dropped anywhere are attached, and so are messages dragged in from the message
+list (as .eml files, as Outlook does; MainWindow fetches them: messagesDropped).
 
 The window only collects; MainWindow sends and saves drafts (sendRequested / draftRequested)
 and closes it when sending worked.
@@ -28,7 +29,7 @@ from ..contacts import format_address
 from ..inline import extract_inline
 from ..linkify import linkify_html
 from ..text import body_text
-from . import iconset
+from . import dnd, iconset
 from .attachment_bar import AttachmentBar
 from .recipients import RecipientEdit
 from .render import quotable_html
@@ -40,19 +41,23 @@ LARGE_MESSAGE = 35 * 1024 * 1024  # Exchange Online's usual limit for a whole me
 class ComposeWindow(QMainWindow):
     sendRequested = Signal(object)    # this window
     draftRequested = Signal(object)
+    messagesDropped = Signal(object, str, list)  # this window, the folder, message ids
 
     def __init__(self, accounts: list[tuple[str, str]], suggestions, defaults: dict,
                  signature, kind: str = NEW, original=None, original_body=None,
                  to: list[str] | None = None, account_id: str | None = None,
-                 original_attachments: list | None = None, parent=None):
+                 original_attachments: list | None = None, detached: bool = False,
+                 parent=None):
         """`accounts`: [(account id, address)] you can send from; `signature(account id)` ->
         a signatures row or None; `defaults`: html, font, size, color (Preferences);
         `original`: the stored message replied to / forwarded, with `original_body`
         (content type, content) and, for a forward, `original_attachments` (its attachments
-        as Attachment objects; None if they couldn't be listed: then they're all kept)."""
+        as Attachment objects; None if they couldn't be listed: then they're all kept).
+        `detached`: `original` is a message from a file, with no copy on the server: this is
+        a new message that only looks like the answer (so it may go out from any account)."""
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.kind, self.original = kind, original
+        self.kind, self.original, self.detached = kind, original, detached
         self._signature = signature
         self.sent = False
         self.draft_id: str | None = None  # once saved to Drafts
@@ -96,7 +101,8 @@ class ComposeWindow(QMainWindow):
             self.sender.addItem(address, account_id_)
         if account_id:
             self.sender.setCurrentIndex(max(self.sender.findData(account_id), 0))
-        self.sender.setEnabled(kind == NEW)  # a reply goes from the mailbox it was received in
+        # a reply goes from the mailbox it was received in
+        self.sender.setEnabled(kind == NEW or detached)
         if len(accounts) > 1:
             form.addRow("From:", self.sender)
         suggestions = list(suggestions)
@@ -314,17 +320,46 @@ class ComposeWindow(QMainWindow):
         return [u.toLocalFile() for u in mime.urls() if u.isLocalFile()] if mime.hasUrls() \
             else []
 
+    @staticmethod
+    def _messages(mime) -> dict | None:
+        """Messages dragged from the message list: {"folder": id, "ids": [...]}."""
+        found = dnd.decode(mime, dnd.MESSAGES)
+        return found if found and found.get("ids") and found.get("folder") else None
+
+    def _accept_messages(self, event) -> bool:
+        """Take a drop of messages (copied: the list keeps them); False if it isn't one."""
+        found = self._messages(event.mimeData())
+        if found is None:
+            return False
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        if event.type() == QEvent.Type.Drop:
+            self.messagesDropped.emit(self, found["folder"], list(found["ids"]))
+        return True
+
     def dragEnterEvent(self, event):
         if self._files(event.mimeData()):
             event.acceptProposedAction()
+        else:
+            self._accept_messages(event)
+
+    def dragMoveEvent(self, event):
+        if not self._files(event.mimeData()):
+            self._accept_messages(event)
 
     def dropEvent(self, event):
-        self._drop(self._files(event.mimeData()))
-        event.acceptProposedAction()
+        if self._files(event.mimeData()):
+            self._drop(self._files(event.mimeData()))
+            event.acceptProposedAction()
+        else:
+            self._accept_messages(event)
 
     def eventFilter(self, obj, event):
         # The body would paste a dropped file's path as text: pictures go into the text where
         # they're dropped, anything else is attached.
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop) \
+                and self._messages(event.mimeData()):
+            return self._accept_messages(event)
         if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove) and \
                 self._files(event.mimeData()):
             event.acceptProposedAction()

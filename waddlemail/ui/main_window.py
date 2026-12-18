@@ -1,6 +1,7 @@
 """Main window: folder pane | message list | reading pane. Network work runs off the UI thread."""
 from __future__ import annotations
 
+import atexit
 import datetime as dt
 import json
 import logging
@@ -32,6 +33,8 @@ from ..graph import NO_SUBFOLDERS
 from ..invites import Invite, parse_invite
 from ..inline import cid_refs, resolve_cids
 from ..mailboxes import MailboxManager
+from ..mailfile import MailFile, eml_name, is_mail_file
+from ..mailfile import load as load_mail_file
 from ..notify import make_notifier
 from ..outbox import (
     attachments_of, deliver, drop_files, keep_files, make_payload, pictures_of, ready,
@@ -221,6 +224,10 @@ class MainWindow(QMainWindow):
         self.msg_view = MessageView()
         self._connect_attachments(self.msg_view)
         self._save_dir: str | None = None  # where attachments were last saved
+        # messages opened from .eml / .msg files, by the id their window uses ("file:...")
+        self._mail_files: dict[str, MailFile] = {}
+        self._file_rows: dict[str, dict] = {}  # the header of each, as a stored message's row
+        self._attach_dir: str | None = None  # messages dragged into a new message, as .eml
         # meeting invitations seen this session: message id -> Invite (None: not an invitation)
         self._invites: dict[str, Invite | None] = {}
         self._invite_failed = False
@@ -1057,17 +1064,25 @@ class MainWindow(QMainWindow):
 
     def _download(self, mid: str, items: list[dict], folder: str, paths=None):
         """A job writing attachments into `folder` (or to `paths`); returns the paths."""
-        row = self.store.message_row(mid)
-        box = self.mailboxes.for_folder(row["folder_id"]) if row else None
-        if box is None:
-            return None
-        item = box.graph.message_path(mid)
+        mail_file = self._mail_files.get(mid)
+        if mail_file is not None:  # from a file: already in memory
+            def fetch(att):
+                return mail_file.attachments[att["id"]].data
+        else:
+            row = self.store.message_row(mid)
+            box = self.mailboxes.for_folder(row["folder_id"]) if row else None
+            if box is None:
+                return None
+            item = box.graph.message_path(mid)
+
+            def fetch(att):
+                return box.graph.attachment_content(item, att["id"])
 
         def job():
             out = []
             for i, att in enumerate(items):
                 path = paths[i] if paths else unique_path(folder, file_name(att))
-                data = box.graph.attachment_content(item, att["id"])
+                data = fetch(att)
                 with open(path, "wb") as fh:
                     fh.write(data)
                 out.append(path)
@@ -1082,7 +1097,10 @@ class MainWindow(QMainWindow):
 
         def done(paths):
             for path in paths:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+                if is_mail_file(path):  # a message: in a window of ours
+                    self.open_mail_files([path])
+                else:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
         self._run(job, done, on_failed=lambda msg: QMessageBox.warning(
             self, "Open attachment", f"The attachment couldn't be opened.\n\n{msg}"),
@@ -1116,6 +1134,139 @@ class MainWindow(QMainWindow):
         self._run(job, done, on_failed=lambda msg: QMessageBox.warning(
             parent, "Save attachment", f"The attachment wasn't saved.\n\n{msg}"),
                   activity="Saving attachment…")
+
+    # -- messages saved as files (.eml, .msg) ---------------------------------
+    def choose_mail_files(self):
+        """File > Open message file…"""
+        start = self._save_dir or QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation) or os.path.expanduser("~")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Open message file", start,
+            "Email messages (*.eml *.msg);;All files (*)")
+        if paths:
+            self._save_dir = os.path.dirname(paths[0])
+            self.open_mail_files(paths)
+
+    def open_from_outside(self, paths: list[str]):
+        """Another start of WaddleMail (a double-click on an .eml in the file manager, say)
+        handed its files to this one."""
+        self.tray.show_window()
+        self.open_mail_files(paths)
+
+    def open_mail_files(self, paths: list[str]):
+        """Each file in a window of its own (read only: nothing is added to a mailbox)."""
+        for path in paths:
+            label = os.path.basename(path)
+            self._run(lambda path=path: load_mail_file(path),
+                      lambda mf, label=label: self._show_mail_file(mf, label),
+                      on_failed=lambda msg, label=label: QMessageBox.warning(
+                          self, "Open message", f"{label} couldn't be opened.\n\n{msg}"),
+                      activity="Opening message…")
+
+    def _show_mail_file(self, mf: MailFile, label: str):
+        mid = f"file:{uuid.uuid4().hex}"
+        self._mail_files[mid] = mf
+        row = {"id": mid, "subject": mf.subject or label, "sender_name": mf.sender[0],
+               "sender_addr": mf.sender[1],
+               "to_recipients": json.dumps([list(p) for p in mf.to]),
+               "cc_recipients": json.dumps([list(p) for p in mf.cc]),
+               "received": mf.date.astimezone(dt.timezone.utc).isoformat() if mf.date else None}
+        self._file_rows[mid] = row
+        win = MessageWindow(row, self.images_action.isChecked(), [], None, self,
+                            respond=lambda kind: self.respond_to_file(kind, mid))
+        self._windows.add(win)
+
+        def gone(*_):
+            self._windows.discard(win)
+            self._mail_files.pop(mid, None)
+            self._file_rows.pop(mid, None)
+        win.destroyed.connect(gone)
+        self._connect_attachments(win.view)
+        win.show()
+        win.set_attachments([{"id": i, "name": a.name, "size": len(a.data),
+                              "contentType": a.content_type}
+                             for i, a in enumerate(mf.attachments)])
+        body = resolve_cids(mf.body, mf.inline) if mf.body_type == "html" else mf.body
+        win.set_body(mf.body_type, body)
+
+    def respond_to_file(self, kind: str, mid: str):
+        """Reply / reply all / forward a message opened from a file. There is no copy of it on
+        the server to answer, so this is a new message made to look like the answer: its
+        recipients, subject and quoted text filled in, and, for a forward, the message's
+        files attached (as real files, uploaded when it's sent)."""
+        mf, row = self._mail_files.get(mid), self._file_rows.get(mid)
+        accounts = self._compose_accounts()
+        if mf is None or row is None:
+            return
+        if not accounts:
+            self.statusBar().showMessage("Sign in first", 4000)
+            return
+        # from the account the message was sent to if you have it, else the one in view
+        mine = {addr.lower(): acc for acc, addr in accounts}
+        account_id = next((mine[a.lower()] for _, a in (*mf.to, *mf.cc, *mf.bcc)
+                           if a.lower() in mine), None)
+        if account_id is None:
+            box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
+            account_id = box.account_id if box else accounts[0][0]
+        body = resolve_cids(mf.body, mf.inline) if mf.body_type == "html" else mf.body
+        files: list[Attachment] = []
+        if kind == "forward":
+            folder = self._temp_dir()
+            for att in mf.attachments:
+                path = unique_path(folder, file_name({"name": att.name}))
+                with open(path, "wb") as fh:
+                    fh.write(att.data)
+                files.append(Attachment.from_file(path))
+                files[-1].content_type = att.content_type
+        win = self._compose(kind=kind, original={**row, "id": None},
+                            original_body=(mf.body_type, body), account_id=account_id,
+                            original_attachments=files, detached=True)
+        win.sender.setEnabled(True)
+
+    def _temp_dir(self) -> str:
+        """A private folder for files made on the way (removed when WaddleMail quits)."""
+        if self._attach_dir is None:
+            self._attach_dir = tempfile.mkdtemp(prefix="waddlemail-")
+            atexit.register(shutil.rmtree, self._attach_dir, True)
+        return self._attach_dir
+
+    def attach_messages(self, win: ComposeWindow, folder_id: str, ids: list[str]):
+        """Messages dragged from the list into a message being written go along as .eml
+        files, as Outlook does."""
+        box = self.mailboxes.for_folder(folder_id)
+        wanted = []
+        for mid in ids:
+            if self.outbox_id(mid) is None:  # (one waiting in the Outbox has no copy on the server)
+                row = self.store.message_row(mid)
+                wanted.append((mid, row["subject"] if row else ""))
+        if box is None or not wanted:
+            self.statusBar().showMessage("Those messages can't be attached yet", 4000)
+            return
+        folder = self._temp_dir()
+
+        def job():
+            out = []
+            for mid, subject in wanted:
+                data = box.graph.message_mime(mid)
+                path = unique_path(folder, eml_name(subject or ""))
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                out.append(path)
+            return out
+
+        def done(paths):
+            if win not in self._windows:  # closed meanwhile
+                return
+            refused = win.attachments.add_files(paths)
+            if refused:
+                QMessageBox.warning(win, "Attach", "Not attached:\n" + "\n".join(refused))
+
+        def failed(msg):
+            QMessageBox.warning(win if win in self._windows else self, "Attach",
+                                f"The message couldn't be attached.\n\n{msg}")
+
+        self._run(job, done, on_failed=failed,
+                  activity="Attaching message…" if len(wanted) == 1 else "Attaching messages…")
 
     # -- older mail ---------------------------------------------------------
     def _update_older_bar(self):
@@ -2205,6 +2356,8 @@ class MainWindow(QMainWindow):
 
         file_menu = mb.addMenu("&File")
         file_menu.addMenu(self.new_menu)          # same menu the toolbar's New button drops down
+        file_menu.addAction(self._action("&Open message file…", self.choose_mail_files,
+                                         QKeySequence.StandardKey.Open))
         file_menu.addSeparator()
         file_menu.addAction(self.act_send_receive)
         file_menu.addSeparator()
@@ -2288,6 +2441,7 @@ class MainWindow(QMainWindow):
                             self.store.signature, parent=self, **kwargs)
         win.sendRequested.connect(self.send_message)
         win.draftRequested.connect(self.save_draft)
+        win.messagesDropped.connect(self.attach_messages)
         self._windows.add(win)
         win.destroyed.connect(lambda *_: self._windows.discard(win))
         win.show()
@@ -2335,7 +2489,7 @@ class MainWindow(QMainWindow):
         taken back out of the Outbox from where it was going to go."""
         if win.mailbox_id is not None:
             return next((b for b in self.mailboxes.all() if b.id == win.mailbox_id), None)
-        if win.original is not None:
+        if win.original is not None and not win.detached:
             return self.mailboxes.for_folder(win.original["folder_id"])
         return next((b for b in self.mailboxes.all()
                      if not b.shared and b.account_id == win.account_id()), None)
@@ -2343,7 +2497,8 @@ class MainWindow(QMainWindow):
     def _payload(self, box, win: ComposeWindow) -> dict:
         """What the window has, to send or save (on the GUI thread)."""
         return make_payload(box.id, win.outgoing(), win.kind,
-                            win.original["id"] if win.original is not None else None,
+                            win.original["id"] if win.original is not None and not win.detached
+                            else None,
                             win.draft_id, win.attachments.items(), win.originals_known,
                             win.has_had_attachments, win.had_pictures)
 

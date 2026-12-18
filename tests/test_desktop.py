@@ -21,7 +21,7 @@ def test_install_and_uninstall(xdg):
     entry = (xdg / "applications" / "waddlemail.desktop").read_text()
     assert "Icon=waddlemail" in entry and "StartupWMClass=WaddleMail" in entry
     exec_line = next(line for line in entry.splitlines() if line.startswith("Exec="))
-    assert "WADDLEMAIL_CLIENT_ID=abc-123" in exec_line and exec_line.endswith(" %u")
+    assert "WADDLEMAIL_CLIENT_ID=abc-123" in exec_line and exec_line.endswith(" %U")
     assert "-m waddlemail" in exec_line or exec_line.split()[-2].endswith("waddlemail")
     for size in (16, 48, 512):
         assert (xdg / f"icons/hicolor/{size}x{size}/apps/waddlemail.png").exists()

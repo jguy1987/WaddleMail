@@ -6,8 +6,10 @@ from pathlib import Path
 
 from . import config
 
-USAGE = """usage: waddlemail [--install-desktop | --uninstall-desktop]
+USAGE = """usage: waddlemail [message.eml | message.msg ...]
+       waddlemail [--install-desktop | --uninstall-desktop]
 
+  message files         open them (in the running WaddleMail, if there is one)
   --install-desktop     add WaddleMail and its icon to your application menu (this user)
   --uninstall-desktop   remove them again
 """
@@ -50,6 +52,11 @@ def main() -> int:
         icon.addFile(str(desktop.icon_png(size)), QSize(size, size))
     app.setWindowIcon(icon)
 
+    from . import instance
+    files = instance.to_paths(args)
+    if files and instance.send_to_running(files):
+        return 0  # the WaddleMail already running opens them
+
     from .settings import Settings
     settings = Settings()
     splash = None
@@ -84,6 +91,11 @@ def main() -> int:
 
     window = MainWindow(store, MailboxManager(store, auth), settings)
     window.show()
+    listener = instance.Listener(window)  # later starts hand their files to this one
+    listener.pathsReceived.connect(window.open_from_outside)
+    if files:
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, lambda: window.open_mail_files(files))
     if splash:
         splash.finish(window)
     return app.exec()

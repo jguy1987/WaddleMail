@@ -12,7 +12,7 @@ Architecture: all
 Depends: ${python3:Depends}, ${misc:Depends},
  python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets,
  python3-pyside6.qtsvg, python3-pyside6.qtwebenginecore, python3-pyside6.qtwebenginewidgets,
- python3-msal, python3-requests, python3-keyring, python3-nh3, python3-jeepney,
+ python3-msal, python3-requests, python3-keyring, python3-nh3, python3-olefile, python3-jeepney,
  hicolor-icon-theme
 Description: Linux mail client for Microsoft 365
  WaddleMail is a mail, calendar, contacts and tasks client for Microsoft 365

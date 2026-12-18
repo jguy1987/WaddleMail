@@ -1,5 +1,5 @@
 Name:           waddlemail
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Linux mail client for Microsoft 365
 
@@ -44,6 +44,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 %{_datadir}/icons/hicolor/*/apps/waddlemail*
 
 %changelog
+* Fri Dec 18 2026 John Mish <jmish1987@gmail.com> - 1.2.0-1
+- Open .eml and .msg files: File > Open message file… (Ctrl+O), from the command line, or from the file manager; a second start hands its files to the running WaddleMail
+- Attached .eml and .msg messages open in a window of their own
+- Reply, Reply all and Forward work on a message opened from a file or an attachment
+- Drag messages from the message list into a new message to attach them as .eml files
+
 * Thu Dec 03 2026 John Mish <jmish1987@gmail.com> - 1.1.0-1
 - Tab completes the address being typed in To, Cc and Bcc; the list is ranked, best match and most contacted first
 - Rooms: book a meeting room from the event editor (seats, building, equipment, free at that time)
