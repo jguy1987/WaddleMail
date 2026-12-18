@@ -97,7 +97,18 @@ Claude to help me build one.
   in the reading pane and the message window. Double-click one to download it to a private
   temporary folder and open it with the desktop's app; right-click to save it (Save as), the
   selected ones or all of them (into a folder; names already there get " (2)"). An attached
-  message saves as `.eml`. Pictures in the body (inline) aren't listed.
+  message saves as `.eml`. Pictures in the body (inline) aren't listed. An attached message
+  (`.eml` or `.msg`) opens in a window of its own instead of in another program.
+- **Opening `.eml` and `.msg` files**: File > Open message file… (Ctrl+O), `waddlemail
+  message.eml`, or double-click one in the file manager (the menu entry from Help > Add to
+  application menu offers WaddleMail for both types; a second start hands its files to the
+  WaddleMail already running). Each opens read-only in a message window with its header, body
+  (pictures the message carries are shown), and attachments, which open and save as usual;
+  messages attached inside it open in turn. **Reply, Reply all and Forward** work from there
+  too (a message opened from disk or from an attachment): as there is nothing on the server to
+  answer, each makes a new message with the recipients, subject and quoted text filled in
+  (a forward carries the message's files), from the account it was sent to, which you can change. `.msg` (Outlook's own format) is read without
+  Outlook: HTML, or the HTML Outlook hides in RTF, or text. Nothing is added to a mailbox.
 - **Pictures in the body** (inline `cid:` attachments, such as logos in signatures and pasted
   screenshots) show in the reader even with remote images off: they're fetched once, stored
   beside the cached body (counting toward the cache size) and work offline.
@@ -146,7 +157,8 @@ Claude to help me build one.
     automatically to new messages and/or replies and forwards; **Insert signature** adds it
     just above the quoted text (or at the end of a new message).
   - **Attachments**: Attach (Ctrl+Shift+A) or drop files anywhere on the window (dropping on
-    the body attaches rather than pasting the path); the strip under the subject shows each
+    the body attaches rather than pasting the path); **drag messages from the message list**
+    into the window to attach them as `.eml` files, as in Outlook (the list keeps them); the strip under the subject shows each
     with its size, Delete or × takes one out, and the total is shown. A forward lists the
     original's attachments so you can leave some out. Files up to 150 MB each (Graph's
     limit: under 3 MB in one request, larger ones through an upload session in pieces under

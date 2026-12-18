@@ -359,6 +359,7 @@ def checks():
     new_button_checks()
     compose_checks()
     attachment_checks()
+    mail_file_checks()
     picture_checks()
     outbox_checks()
     tasks_checks()
@@ -1458,6 +1459,131 @@ def attachment_checks():
     w._save_event(dlg, st.event_row(eid))
     wait(500)
     check(atts.items.get(f"/me/events/{eid}") == [], "...and one can be removed")
+
+
+def close_compose(win):
+    """Close a message window that may have closed itself (a send that worked does)."""
+    if win in compose_windows():
+        win.sent = True
+        win.close()
+    wait(100)
+
+
+def mail_file_checks():
+    """Opening .eml / .msg files, and dragging messages from the list into a new message."""
+    from email.message import EmailMessage
+    from PySide6.QtGui import QDropEvent
+    from PySide6.QtCore import QPointF
+    from tests.test_mailfile import eml, sample_msg
+    from waddlemail.ui import dnd
+    from waddlemail.ui.message_view import MessageWindow
+
+    folder = tmp / "mailfiles"
+    folder.mkdir(exist_ok=True)
+
+    def build(e):
+        e.set_content("see you at noon")
+        e.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename="menu.pdf")
+    (folder / "lunch.eml").write_bytes(eml(build))
+    (folder / "q.msg").write_bytes(sample_msg())
+    (folder / "bad.eml").write_bytes(b"not a message at all")
+
+    def message_windows(title=None):
+        return [x for x in w._windows if isinstance(x, MessageWindow)
+                and (title is None or x.windowTitle() == title)]
+
+    out_file, out_file.atts = FakeOutbox(), FakeAttachments()
+    out_file.install()
+    out_file.atts.install()
+    warnings.clear()
+    w.open_mail_files([str(folder / "lunch.eml"), str(folder / "q.msg"), str(folder / "bad.eml")])
+    wait(1000)
+    lunch, quarterly = message_windows("Lunch ☕"), message_windows("Quarterly numbers")
+    check(len(lunch) == 1 and len(quarterly) == 1, "open .eml and .msg files: a window each")
+    check(any("bad.eml" in t for t in warnings), "a file that isn't a message says so")
+    q = quarterly[0]
+    check("Ann Lee" in q.view.header.sender.text() and "Bob" in q.view.header.to.text()
+          and "Cy" in q.view.header.cc.text(), "...with who it's from and to")
+    items = q.view.attachments.attachments()
+    check([i["name"] for i in items] == ["report.pdf", "Inner mail.eml"],
+          "...its attachments listed (the body's logo is not)")
+    from PySide6.QtWidgets import QToolBar
+    check(all(q.act_move not in bar.actions() for bar in q.findChildren(QToolBar)),
+          "...no Move / Copy")
+    got = []
+    q.view.reader.page().toPlainText(got.append)
+    wait(600)
+    check(got and "Hi there" in got[0], "...and the body")
+
+    job = w._download(q.message_id, [items[0]], str(folder))
+    saved = job()
+    check(Path(saved[0]).read_bytes() == b"%PDF-1.4 data", "an attachment saves from the file")
+    w.open_attachments(q.message_id, [items[1]])  # an attached message opens in a window
+    wait(1000)
+    check(len(message_windows("Inner mail")) == 1, "an attached .eml opens in a window of its own")
+    # Reply / Reply all / Forward from a message opened from a file
+    sent_before = len(w._windows)
+    src = lunch[0]
+    src_mid = src.message_id
+    w.respond_to_file("reply", src_mid)
+    wait(300)
+    win = compose_windows()[-1]
+    check(win.to.addresses() == ["Ann Lee <ann@example.com>"] and win.subject.text() == "RE: Lunch ☕"
+          and "see you at noon" in win.editor.text() and "From: Ann Lee" in win.editor.text()
+          and not win.attachments.items(), "reply to a file: sender, subject, quoted text")
+    check(win.sender.isEnabled(), "...from any of your accounts")
+    win.act_send.trigger()
+    wait(500)
+    check(out_file.sent and out_file.sent[-1]["subject"] == "RE: Lunch ☕"
+          and not out_file.responses, "...goes out as a new message (nothing on the server to answer)")
+    close_compose(win)
+    w.respond_to_file("replyAll", src_mid)
+    wait(300)
+    win = compose_windows()[-1]
+    check(set(win.to.addresses()) >= {"Ann Lee <ann@example.com>", "Bob <bob@example.com>"}
+          and any("dee@example.com" in a for a in win.cc.addresses()), "reply all: To and Cc kept")
+    close_compose(win)
+    w.respond_to_file("forward", src_mid)
+    wait(300)
+    win = compose_windows()[-1]
+    check(win.subject.text() == "FW: Lunch ☕" and not win.to.addresses()
+          and [a.name for a in win.attachments.items()] == ["menu.pdf"]
+          and win.attachments.items()[0].path, "forward from a file: its attachments go along")
+    win.to.setText("zed@x.com; ")
+    win.act_send.trigger()
+    wait(600)
+    check(out_file.drafts and [n for i, n in out_file.atts.added][-1:] == ["menu.pdf"]
+          and out_file.sent_drafts, "...and are uploaded when it's sent")
+    close_compose(win)
+
+    n = len(w._mail_files)
+    for x in message_windows():
+        x.close()
+    wait(300)
+    check(len(w._mail_files) == n - 3 and not w._mail_files, "closing the windows lets go of the files")
+
+    # drag messages from the list into a message being written
+    mime_eml = eml(build)
+    graph.GraphClient.message_mime = lambda self, mid: mime_eml
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    mime = dnd.encode(dnd.MESSAGES, {"folder": "in", "ids": ["m1", "m2"]})
+    ev = QDropEvent(QPointF(10, 10), Qt.DropAction.MoveAction | Qt.DropAction.CopyAction, mime,
+                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    win.eventFilter(win.editor.edit.viewport(), ev)
+    check(ev.isAccepted() and ev.dropAction() == Qt.DropAction.CopyAction,
+          "dropping messages on the body: accepted as a copy")
+    wait(1000)
+    atts = win.attachments.items()
+    check([a.name for a in atts] == ["Q4 budget review.eml", "Re_ Offsite agenda.eml"]
+          and all(a.content_type == "message/rfc822" and a.size == len(mime_eml) for a in atts),
+          "...attached as .eml files named after their subjects")
+    check("Q4 budget" not in win.editor.text(), "...and nothing pasted into the text")
+    win.sent = True
+    win.close()
+    wait(200)
+    del graph.GraphClient.message_mime
 
 
 def picture_checks():

@@ -383,9 +383,10 @@ class MessageWindow(QMainWindow):
 
     def __init__(self, row, remote_images: bool, reply_actions: list[QAction], move_copy,
                  parent=None, respond=None):
-        """`move_copy(copy: bool)` asks for a folder and moves (or copies) this message;
-        `respond(kind)` replies / replies all / forwards it (kind: reply, replyAll,
-        forward). `reply_actions` are shown as they are (placeholders)."""
+        """`move_copy(copy: bool)` asks for a folder and moves (or copies) this message (None
+        for a message opened from a file: no Move or Copy); `respond(kind)` replies / replies
+        all / forwards it (kind: reply, replyAll, forward). `reply_actions` are shown as they
+        are (placeholders)."""
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(row["subject"] or "(no subject)")
@@ -409,18 +410,20 @@ class MessageWindow(QMainWindow):
                 bar.addAction(act)
         for act in reply_actions:
             bar.addAction(act)
-        bar.addSeparator()
         self.act_move = QAction(iconset.load("folder-input"), "Mo&ve to folder…", self)
         self.act_move.setIconText("Move")  # the toolbar's label
         self.act_move.setToolTip("Move to folder (Ctrl+Shift+V)")
         self.act_move.setShortcut(QKeySequence("Ctrl+Shift+V"))
-        self.act_move.triggered.connect(lambda: move_copy(False))
+        if move_copy is not None:
+            self.act_move.triggered.connect(lambda: move_copy(False))
         self.act_copy = QAction(iconset.load("copy"), "Cop&y to folder…", self)
         self.act_copy.setIconText("Copy")
         self.act_copy.setToolTip("Copy to folder")
-        self.act_copy.triggered.connect(lambda: move_copy(True))
-        bar.addAction(self.act_move)
-        bar.addAction(self.act_copy)
+        if move_copy is not None:
+            self.act_copy.triggered.connect(lambda: move_copy(True))
+            bar.addSeparator()
+            bar.addAction(self.act_move)
+            bar.addAction(self.act_copy)
         bar.addSeparator()
         self.images = QAction(iconset.load("image"), "Load images", self)
         self.images.setCheckable(True)
@@ -436,9 +439,10 @@ class MessageWindow(QMainWindow):
         self.addAction(close)
 
         menu = self.menuBar().addMenu("&Message")
-        menu.addAction(self.act_move)
-        menu.addAction(self.act_copy)
-        menu.addSeparator()
+        if move_copy is not None:
+            menu.addAction(self.act_move)
+            menu.addAction(self.act_copy)
+            menu.addSeparator()
         menu.addAction(self.images)
         menu.addSeparator()
         menu.addAction(close)

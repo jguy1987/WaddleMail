@@ -751,6 +751,10 @@ class GraphClient:
         return self._request(f"{item}/attachments/{quote(attachment_id, safe='')}/$value",
                              raw=True)
 
+    def message_mime(self, message_id: str) -> bytes:
+        """The whole message as MIME text (an .eml), with its attachments."""
+        return self._request(f"{self.message_path(message_id)}/$value", raw=True)
+
     def inline_images(self, item: str, wanted: set[str]) -> dict[str, tuple[str, bytes]]:
         """The pictures the body of `item` (message_path / event_path) links to with cid:
         (`wanted`, as cid_key()s): {content id: (type, bytes)}. Inline attachments are tried
