@@ -244,6 +244,20 @@ _NEW_MESSAGE_COLUMNS = {
     "last_verb": "INTEGER", "size": "INTEGER", "categories": "TEXT",
 }
 
+def is_mutable_id(message_id: str) -> bool:
+    """Graph's default message ids start AAMk; the immutable ones we ask for, AAkA."""
+    return message_id.startswith("AAMk")
+
+
+# a stored row that is the same message as :id under the other kind of id
+_TWIN = """SELECT id FROM messages
+WHERE folder_id = :folder_id AND received = :received AND id <> :id
+  AND (id LIKE 'AAMk%') <> (:id LIKE 'AAMk%')
+  AND COALESCE(subject,'') = COALESCE(:subject,'')
+  AND LOWER(COALESCE(sender_addr,'')) = LOWER(COALESCE(:sender_addr,''))
+  AND COALESCE(conversation_id,'') = COALESCE(:conversation_id,'')
+LIMIT 1"""
+
 _UPSERT_MESSAGE = """
 INSERT INTO messages(id, folder_id, conversation_id, subject, sender_name, sender_addr,
                      received, is_read, has_attachments, preview, to_recipients, cc_recipients,
@@ -414,6 +428,10 @@ class Store:
                               " OR key LIKE 'window:%'")
             self.conn.execute("INSERT OR REPLACE INTO sync_state(key, value)"
                               " VALUES('delta_query', ?)", (DELTA_QUERY_VERSION,))
+        if self.get_state("id-twins") is None:  # once: copies left by earlier versions
+            self.merge_id_twins()
+            self.purge_orphan_bodies()
+            self.set_state("id-twins", "1")
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -588,22 +606,65 @@ class Store:
                                     (item["id"], folder_id))
                     rm += cur.rowcount
                 else:
+                    row = _row_from_item(item, folder_id)
+                    # The same message under the other kind of id (see _id_twin): one row, with
+                    # the immutable id and what the server said just now; not new mail again.
+                    twin = self._id_twin(c, row)
+                    if twin is not None and is_mutable_id(row["id"]):
+                        row["id"] = twin
                     stored = c.execute(
                         "SELECT f.well_known FROM messages m LEFT JOIN folders f"
-                        " ON f.id = m.folder_id WHERE m.id=?", (item["id"],)).fetchone()
+                        " ON f.id = m.folder_id WHERE m.id=?", (row["id"],)).fetchone()
                     if new is not None or changed is not None:
-                        target = changed if stored is not None else new
+                        target = changed if (stored is not None or twin is not None) else new
                         if target is not None:
-                            target.append(item["id"])
+                            target.append(row["id"])
                     if stored is not None and stored["well_known"] == "drafts":
                         # A draft is the one kind of message whose text changes: edited in
                         # another client (Outlook on the web), then perhaps sent, which moves
                         # it to Sent Items. The cached text (and its pictures, by trigger) is
                         # from before; read it again when it is next opened.
-                        c.execute("DELETE FROM bodies WHERE message_id=?", (item["id"],))
-                    c.execute(_UPSERT_MESSAGE, _row_from_item(item, folder_id))
+                        c.execute("DELETE FROM bodies WHERE message_id=?", (row["id"],))
+                    if twin is not None and twin != row["id"]:
+                        self._rename_message(c, twin, row["id"])
+                    c.execute(_UPSERT_MESSAGE, row)
                     up += 1
         return up, rm
+
+    @staticmethod
+    def _id_twin(c, row: dict) -> str | None:
+        """The id of the stored row that is this same message under the other kind of id.
+        We ask for immutable ids (graph._prefer), but now and then the server answers with the
+        default, mutable one (AAMk...) for a message we hold under its immutable one; as the
+        rows have different keys, the message showed twice. Same folder, time, subject, sender
+        and conversation is what tells them apart from two messages the server really holds
+        (two deliveries of one mail have different conversations, or ids of the same kind)."""
+        if not row.get("received"):
+            return None
+        found = c.execute(_TWIN, row).fetchone()
+        return found[0] if found else None
+
+    @staticmethod
+    def _rename_message(c, old: str, new: str) -> None:
+        """Drop the row `old`, which `new` replaces, keeping what hangs off it."""
+        c.execute("DELETE FROM messages WHERE id=?", (old,))
+        c.execute("UPDATE OR IGNORE pending SET message_id=? WHERE message_id=?", (new, old))
+        c.execute("DELETE FROM pending WHERE message_id=?", (old,))
+        c.execute("UPDATE OR IGNORE bodies SET message_id=? WHERE message_id=?", (new, old))
+
+    def merge_id_twins(self) -> int:
+        """Remove the rows that are a message's mutable-id copy of one held under its
+        immutable id (see _id_twin), as left by earlier versions. Returns how many."""
+        with self.conn as c:
+            cur = c.execute(
+                "DELETE FROM messages WHERE id LIKE 'AAMk%'"
+                " AND id NOT IN (SELECT message_id FROM pending)"
+                " AND EXISTS (SELECT 1 FROM messages b WHERE b.folder_id = messages.folder_id"
+                "   AND b.received = messages.received AND b.id NOT LIKE 'AAMk%'"
+                "   AND COALESCE(b.subject,'') = COALESCE(messages.subject,'')"
+                "   AND LOWER(COALESCE(b.sender_addr,'')) = LOWER(COALESCE(messages.sender_addr,''))"
+                "   AND COALESCE(b.conversation_id,'') = COALESCE(messages.conversation_id,''))")
+            return cur.rowcount
 
     def prune_folder(self, folder_id: str, keep_ids: set[str], since: str | None = None) -> int:
         """Delete messages in a folder that were not seen during a full resync of the period

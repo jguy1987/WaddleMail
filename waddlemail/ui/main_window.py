@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import copy
 import datetime as dt
 import json
 import logging
@@ -9,6 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -131,6 +133,10 @@ class MainWindow(QMainWindow):
         self.store, self.mailboxes = store, mailboxes
         self.settings = settings
         self.pool = QThreadPool.globalInstance()
+        # Sending has threads of its own: it must never wait behind a sync or a download.
+        self.send_pool = QThreadPool(self)
+        self.send_pool.setMaxThreadCount(2)
+        self._sending: set[int] = set()  # Outbox items being sent now (after the window left)
         self._workers: set[Worker] = set()
         self._windows: set[MessageWindow] = set()
         self._current_folder: str | None = None
@@ -348,8 +354,9 @@ class MainWindow(QMainWindow):
         self._start_initial_sync()
 
     # -- background plumbing ------------------------------------------
-    def _run(self, fn, on_done, *args, on_failed=None, activity: str | None = None):
-        """Run `fn` on a worker thread; `activity` names it in the status indicator."""
+    def _run(self, fn, on_done, *args, on_failed=None, activity: str | None = None, pool=None):
+        """Run `fn` on a worker thread (of `pool`, else the shared ones); `activity` names it
+        in the status indicator."""
         w = Worker(fn, *args)
         self._workers.add(w)
         token = self.status.begin(activity) if activity else None
@@ -365,7 +372,7 @@ class MainWindow(QMainWindow):
         if on_failed is not None:
             w.signals.failed.connect(on_failed)
         w.signals.failed.connect(cleanup)
-        self.pool.start(w)
+        (pool or self.pool).start(w)
 
     def _on_error(self, msg: str):
         if self.status.state in (graph.OFFLINE, graph.SIGNIN):
@@ -2512,15 +2519,23 @@ class MainWindow(QMainWindow):
     def _outbox_folder(self) -> str:
         return str(Path(self.store.path).parent / "outbox" / uuid.uuid4().hex)
 
+    SEND_PATIENCE_MS = 2500  # a send still going after this waits in the Outbox, window gone
+
     def send_message(self, win: ComposeWindow):
-        """Send now; if the server can't be reached, the message waits in the Outbox (with
-        copies of its files) and goes out on a later try. A refusal (an address the server
-        won't take) is shown, and the window stays open to fix it."""
+        """Send now. If it takes longer than a moment (a reply through a draft, big files, a
+        slow server), the message goes to the Outbox to wait, the window closes, and the
+        sending carries on from there. If the server can't be reached, it waits in the Outbox
+        (with copies of its files) and goes out on a later try. A refusal (an address the
+        server won't take) is shown, and the window stays open to fix it: or, when the window
+        has gone, the message stays in the Outbox with the reason, to open and fix."""
         box = self._sending_box(win)
         if box is None:
             return
         p = self._payload(box, win)
         win.act_send.setEnabled(False)
+        title = p["subject"] or "(no subject)"
+        state = {"item": None, "over": False}  # the Outbox item it waits in; finished?
+        started = time.perf_counter()
 
         def job():
             try:
@@ -2530,29 +2545,85 @@ class MainWindow(QMainWindow):
                 if not transient(exc):
                     raise
                 keep_files(p, self._outbox_folder())
-                self.store.outbox_add(box.id, p, str(exc))
                 return str(exc)
 
-        def done(queued: str | None):
-            win.sent = True
+        def detach():
+            """Still sending: let it wait in the Outbox, and give the window back."""
+            if state["over"] or state["item"] is not None:
+                return
+            try:  # (the worker is writing to `p`: a copy of how far it got)
+                waiting = copy.deepcopy(p)
+            except RuntimeError:
+                return  # changed under our hands: keep the window, look again at the end
+            # If this app is closed before the send ends, the Outbox has it as a send that
+            # may have got through (so it looks in Sent Items before it sends again).
+            waiting["tried"], waiting["maybe_sent"] = True, time.time()
+            state["item"] = self.store.outbox_add(box.id, waiting)
+            self._sending.add(state["item"])
+            win.sent = True  # (closes without asking)
             win.close()
+            self.statusBar().showMessage(
+                f"Sending \"{title}\" in the Outbox…", 8000)
+            self._outbox_changed()
+
+        def finish():
+            state["over"] = True
+            timer.stop()
+            item = state["item"]
+            if item is not None:
+                self._sending.discard(item)
+            return item
+
+        def done(queued: str | None):
+            item = finish()
+            log.info("send of %r took %.1fs (%s)", title, time.perf_counter() - started,
+                     "queued" if queued else "sent")
+            if item is not None:  # the window has gone: the Outbox item is what's left
+                if queued is None:
+                    self.store.outbox_remove(item)
+                else:
+                    self.store.outbox_update(item, p, queued)
+            else:
+                win.sent = True
+                win.close()
+                if queued is not None:
+                    self.store.outbox_add(box.id, p, queued)
             if queued is not None:
                 self.statusBar().showMessage(
-                    f"Not sent yet ({queued}): \"{p['subject'] or '(no subject)'}\" waits in "
+                    f"Not sent yet ({queued}): \"{title}\" waits in "
                     "the Outbox and goes out when the server can be reached", 10_000)
                 self._outbox_changed()
                 return
-            self.statusBar().showMessage(f"Sent: {p['subject'] or '(no subject)'}", 5000)
+            self._outbox_changed()
+            self.statusBar().showMessage(f"Sent: {title}", 5000)
             self._answered(p)
             QTimer.singleShot(5000, self.sync_current)  # the reply mark, Sent Items
 
         def failed(msg: str):
+            item = finish()
+            log.warning("send of %r failed after %.1fs: %s", title,
+                        time.perf_counter() - started, msg)
+            if item is not None:  # the window has gone: the message stays, with the reason
+                try:
+                    keep_files(p, self._outbox_folder())
+                except OSError:
+                    pass
+                self.store.outbox_update(item, p, msg, refused=True)
+                self._outbox_changed()
+                QMessageBox.warning(
+                    self, "Send", f"\"{title}\" wasn't sent.\n\n{msg}\n\nIt's in the "
+                    "Outbox: open it there to fix it, then send it again.")
+                return
             win.act_send.setEnabled(True)
             self._saved(win, p)  # (a draft may have been made: the next try reuses it)
             win.draft_id = p["draft_id"]
             QMessageBox.warning(win, "Send", f"The message wasn't sent.\n\n{msg}")
 
-        self._run(job, done, on_failed=failed, activity="Sending…")
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(detach)
+        timer.start(self.SEND_PATIENCE_MS)
+        self._run(job, done, on_failed=failed, activity="Sending…", pool=self.send_pool)
 
     def _answered(self, p: dict):
         """The replied / forwarded mark on the original, right away."""
@@ -2675,7 +2746,7 @@ class MainWindow(QMainWindow):
             return
         items = self.store.outbox_items(refused=everything)
         boxes = {b.id: b for b in self.mailboxes.all()}
-        items = [i for i in items if i["mailbox_id"] in boxes]
+        items = [i for i in items if i["mailbox_id"] in boxes and i["id"] not in self._sending]
         if not items:
             return
         self._flushing = True
@@ -2742,6 +2813,9 @@ class MainWindow(QMainWindow):
         on its way)."""
         item = self.store.outbox_item(item_id)
         if item is None:
+            return
+        if item_id in self._sending:
+            self.statusBar().showMessage("That message is being sent right now", 4000)
             return
         p = json.loads(item["payload"])
         original = self.store.message_row(p["original_id"]) if p["original_id"] else None

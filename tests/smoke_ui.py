@@ -360,6 +360,7 @@ def checks():
     compose_checks()
     attachment_checks()
     mail_file_checks()
+    slow_send_checks()
     picture_checks()
     outbox_checks()
     tasks_checks()
@@ -1584,6 +1585,81 @@ def mail_file_checks():
     win.close()
     wait(200)
     del graph.GraphClient.message_mime
+
+
+def slow_send_checks():
+    """A send that takes long leaves the window and waits in the Outbox while it goes on."""
+    import threading
+    out = FakeOutbox()
+    out.install()
+    gate = threading.Event()
+    behaviour = {"error": None}
+
+    def slow_send(c, message):
+        gate.wait(5)
+        if behaviour["error"] is not None:
+            raise behaviour["error"]
+        out.sent.append(message)
+
+    graph.GraphClient.send_mail = slow_send
+    w.SEND_PATIENCE_MS = 150
+
+    def start(subject):
+        gate.clear()
+        w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+        wait(200)
+        win = compose_windows()[-1]
+        win.subject.setText(subject)
+        win.act_send.trigger()
+        return win
+
+    win = start("Slow one")
+    wait(600)
+    check(win not in compose_windows() and len(st.outbox_items()) == 1
+          and w._sending, "a send still going leaves the window and waits in the Outbox")
+    item = st.outbox_items()[0]["id"]
+    w.edit_outbox_item(item)
+    check(not [x for x in compose_windows() if x.subject.text() == "Slow one"],
+          "...and can't be taken out to edit while it goes")
+    gate.set()
+    wait(800)
+    check(not st.outbox_items() and not w._sending
+          and [m["subject"] for m in out.sent if m["subject"] == "Slow one"],
+          "...then it is sent and gone from the Outbox")
+
+    behaviour["error"] = graph.GraphError("Graph 400: bad address", 400)
+    warnings.clear()
+    win = start("Refused one")
+    wait(500)
+    gate.set()
+    wait(800)
+    left = st.outbox_items()
+    check(len(left) == 1 and left[0]["refused"] and "bad address" in (left[0]["error"] or "")
+          and any("Refused one" in t for t in warnings),
+          "a refusal after the window left: it stays in the Outbox with the reason, and says so")
+    st.outbox_remove(left[0]["id"])
+
+    import requests
+    behaviour["error"] = requests.ConnectionError("offline")
+    win = start("Offline one")
+    wait(500)
+    gate.set()
+    wait(800)
+    left = st.outbox_items()
+    check(len(left) == 1 and not left[0]["refused"] and not w._sending,
+          "offline after the window left: it waits in the Outbox for a later try")
+    st.outbox_remove(left[0]["id"])
+
+    # a quick send is as before: the window closes when it's sent, nothing waits
+    behaviour["error"] = None
+    w.SEND_PATIENCE_MS = 5000
+    gate.set()
+    win = start("Quick one")
+    gate.set()
+    wait(500)
+    check(win not in compose_windows() and not st.outbox_items()
+          and [m for m in out.sent if m["subject"] == "Quick one"], "a quick send is unchanged")
+    del w.SEND_PATIENCE_MS
 
 
 def picture_checks():
