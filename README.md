@@ -11,6 +11,9 @@ Claude to help me build one.
 
 - Sign-in with MSAL (public client, system browser + PKCE, no client secret). Tokens are kept in the
   system keyring, or a 0600 file if no keyring is available.
+  When a stored sign-in stops working, the status indicator says "Sign-in needed" and requests
+  fail at once; click it to sign in again in the browser (nothing opens a page by itself, and
+  an unfinished sign-in is given up after 5 minutes).
 - **Adding an account**: the first run opens a welcome wizard that asks for your first account;
   File > Add account… asks the same. Choose the kind (Microsoft 365 / Exchange Online; IMAP /
   SMTP is listed for a later version) and type your address: the browser's sign-in page opens

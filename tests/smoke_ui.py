@@ -312,6 +312,16 @@ def checks():
     check("m5" in ids(), "full-text: a word in a cached body")
     check("old1" in ids() and "on server" in w.filter_bar.count.text(),
           "server search adds mail that was never synced")
+    renewed = []
+    w.mailboxes.sign_in_again = lambda: renewed.append(1) or []
+    w.status.report(graph.SIGNIN, "sign-in required")
+    wait(200)
+    check("Sign-in needed" in w.statusBar().currentMessage(), "sign-in needed is announced")
+    w.status.clicked.emit()
+    wait(300)
+    check(renewed == [1], "clicking the indicator signs in again (nothing opened by itself)")
+    w.status.report(graph.ONLINE, "")
+    wait(100)
     QTest.keyClick(w.filter_bar.search, Qt.Key.Key_Escape)
     for text, want, what in (
             ("from:priya", ["m1"], "search operator: from:"),

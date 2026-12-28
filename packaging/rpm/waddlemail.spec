@@ -1,5 +1,5 @@
 Name:           waddlemail
-Version:        1.3.0
+Version:        1.3.1
 Release:        1%{?dist}
 Summary:        Linux mail client for Microsoft 365
 
@@ -44,6 +44,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 %{_datadir}/icons/hicolor/*/apps/waddlemail*
 
 %changelog
+* Mon Dec 28 2026 John Mish <jmish1987@gmail.com> - 1.3.1-1
+- Fixed: a sign-in that no longer works (expired or revoked) used to open a browser page from a background thread and hold every other request behind it, so message windows sat on "Loading…" for as long as that page was open; background requests now fail at once and the status indicator says "Sign-in needed"
+- Click the status indicator when it says so to sign in again; nothing opens a browser page by itself, and a sign-in page that isn't finished in 5 minutes is given up on
+
 * Mon Dec 28 2026 John Mish <jmish1987@gmail.com> - 1.3.0-1
 - Search operators in the quick filter: from:, to:, cc:, bcc:, subject:, body:, category:, after:, before:, on:, has:attachment, is:unread/read/flagged, importance:; quote values, - excludes, me is you
 - Advanced button next to the filter box: a form that reads and writes the same operator text

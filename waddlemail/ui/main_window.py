@@ -158,7 +158,8 @@ class MainWindow(QMainWindow):
 
         # Bottom right: connection state and what's happening.
         self.status = StatusIndicator(self.store.pending_count)
-        self.status.clicked.connect(self.sync_current)
+        self.status.clicked.connect(self._status_clicked)
+        self.status.connection_changed.connect(self._connection_changed)
         self.statusBar().addPermanentWidget(self.status)
         graph.status_hook = self.status.report
         self.mailboxes.progress = self.status.progress
@@ -373,6 +374,37 @@ class MainWindow(QMainWindow):
             w.signals.failed.connect(on_failed)
         w.signals.failed.connect(cleanup)
         (pool or self.pool).start(w)
+
+    def _status_clicked(self):
+        """The status indicator: sync now, or, when it says sign-in is needed, sign in."""
+        if self.status.state == graph.SIGNIN:
+            self.sign_in_again()
+        else:
+            self.sync_current()
+
+    def _connection_changed(self, state: str, _detail: str):
+        if state == graph.SIGNIN:  # (nothing opens by itself: a page nobody sees hangs things)
+            self.statusBar().showMessage(
+                "Sign-in needed: click the status indicator (bottom right) to sign in", 30_000)
+
+    def sign_in_again(self):
+        """Sign in again, in the browser, where the stored sign-in no longer works; then sync."""
+        if getattr(self, "_signing_in", False):
+            return
+        self._signing_in = True
+        self.statusBar().showMessage("Signing in… (finish in your browser)")
+
+        def done(_renewed):
+            self._signing_in = False
+            self.statusBar().clearMessage()
+            self.sync_current()
+
+        def failed(msg: str):
+            self._signing_in = False
+            QMessageBox.warning(self, "Sign in", f"Signing in didn't finish.\n\n{msg}")
+
+        self._run(self.mailboxes.sign_in_again, done, on_failed=failed,
+                  activity="Signing in…")
 
     def _on_error(self, msg: str):
         if self.status.state in (graph.OFFLINE, graph.SIGNIN):
