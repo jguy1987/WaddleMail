@@ -19,6 +19,8 @@ the next try waits SETTLE seconds, so a message that did get through is in Sent 
 from __future__ import annotations
 
 import base64
+import contextlib
+import logging
 import os
 import shutil
 import time
@@ -32,6 +34,19 @@ from .auth import AuthError
 from .compose import Outgoing
 from .graph import SEND_MARK, GraphClient, GraphError
 from .inline import InlineImage, cid_refs
+
+log = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _step(name: str):
+    """Log how long a step of sending took (so a slow send shows where the time goes)."""
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        log.info("send: %s took %.1fs", name, time.perf_counter() - start)
+
 
 TRANSIENT = {None, 408, 429, 500, 502, 503, 504}  # worth trying again later
 SETTLE = 120  # seconds to wait after a send that may have got through, before looking for it
@@ -88,6 +103,7 @@ def make_payload(mailbox_id: str, out: Outgoing, kind: str = "new",
         "originals_known": originals_known,
         "has_had_attachments": has_had_attachments or bool(attachments),
         "had_pictures": had_pictures, "tried": False, "files": None,
+        "maybe_sent": 0,  # (a key from the start, as the payload is written while it's used)
     }
 
 
@@ -106,21 +122,32 @@ def write_draft(graph: GraphClient, p: dict) -> str:
     what changed."""
     message = p["message"]
     if p["draft_id"] is None and p["original_id"] is None:
-        p["draft_id"] = graph.create_draft(message)["id"]
+        with _step("create the draft"):
+            p["draft_id"] = graph.create_draft(message)["id"]
     else:
         if p["draft_id"] is None:  # Exchange's reply/forward draft: threading, and the
-            p["draft_id"] = graph.create_response(p["original_id"], p["kind"])["id"]  # copies
-        graph.update_message(p["draft_id"], message)
+            with _step(f"{p['kind']} draft"):  # copies
+                p["draft_id"] = graph.create_response(p["original_id"], p["kind"])["id"]
+        with _step("write the draft"):
+            graph.update_message(p["draft_id"], message)
     item = graph.message_path(p["draft_id"])
+    pictures = pictures_of(p)
+    wants_pictures = bool(pictures or p["had_pictures"])
+    listing = None
+    if p["has_had_attachments"] or wants_pictures:  # (once, for both)
+        with _step("list the draft's attachments"):
+            listing = graph.attachments(item)
     if p["has_had_attachments"]:  # upload the new, remove the ones taken out
         atts = attachments_of(p)
-        reconcile(graph, item, atts, remove_others=p["originals_known"])
+        with _step(f"attachments ({len(atts)})"):
+            reconcile(graph, item, atts, remove_others=p["originals_known"], listing=listing)
         p["attachments"] = [asdict(a) for a in atts]
-    pictures = pictures_of(p)
-    if pictures or p["had_pictures"]:  # the body's cid: links point to these
+    if wants_pictures:  # the body's cid: links point to these
         ours = {i.content_id.lower() for i in pictures}
-        reconcile_inline(graph, item, pictures,
-                         keep_others=bool(cid_refs(message["body"]["content"]) - ours))
+        with _step(f"pictures ({len(pictures)})"):
+            reconcile_inline(graph, item, pictures,
+                             keep_others=bool(cid_refs(message["body"]["content"]) - ours),
+                             listing=listing)
         p["had_pictures"] = True
     return p["draft_id"]
 
@@ -142,11 +169,13 @@ def deliver(graph: GraphClient, p: dict) -> None:
         if p["original_id"] is None and p["draft_id"] is None and not p["attachments"] \
                 and not p["inline"]:
             sending = True
-            graph.send_mail(p["message"])  # a plain new message: straight out
+            with _step("sendMail"):
+                graph.send_mail(p["message"])  # a plain new message: straight out
         else:
             draft_id = write_draft(graph, p)
             sending = True
-            graph.send_draft(draft_id)
+            with _step("send the draft"):
+                graph.send_draft(draft_id)
     except Exception as exc:
         if sending and possibly_sent(exc):
             p["maybe_sent"] = time.time()

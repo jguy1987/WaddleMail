@@ -74,14 +74,16 @@ class ReconcileResult:
 
 
 def reconcile(graph: GraphClient, item: str, wanted: list[Attachment],
-              remove_others: bool = True) -> ReconcileResult:
+              remove_others: bool = True, listing: list[dict] | None = None) -> ReconcileResult:
     """Make the attachments of `item` (a path from graph.message_path/event_path) the
     `wanted` ones. Inline attachments (pictures in the body) are left alone, and so is
     everything not in `wanted` when `remove_others` is False (when the list of what was there
     couldn't be loaded, say). Updates each Attachment's remote_id, so doing it again later
-    only sends the differences."""
+    only sends the differences. `listing`: graph.attachments(item) if it was just fetched (one
+    request less when pictures are reconciled too)."""
     result = ReconcileResult()
-    remote = [a for a in graph.attachments(item) if not a.get("isInline")]
+    remote = [a for a in (graph.attachments(item) if listing is None else listing)
+              if not a.get("isInline")]
     known = {a.remote_id for a in wanted if a.remote_id}
     pending = [a for a in wanted if a.remote_id is None and a.original]
     # A forward's copies: one each. By name and size first; then by name alone, since the
@@ -121,13 +123,15 @@ def reconcile(graph: GraphClient, item: str, wanted: list[Attachment],
 
 
 def reconcile_inline(graph: GraphClient, item: str, images: list[InlineImage],
-                     keep_others: bool = False) -> ReconcileResult:
+                     keep_others: bool = False,
+                     listing: list[dict] | None = None) -> ReconcileResult:
     """Make the inline pictures of `item` the body's `images`: upload the ones not there yet
     (found by name, which follows the content) and remove the rest: earlier versions', and
     the copies Exchange puts on a reply or forward of the original's (the body has its own
     copies of those). `keep_others` keeps the rest: the body still links to some of them."""
     result = ReconcileResult()
-    remote = [a for a in graph.attachments(item) if a.get("isInline")]
+    remote = [a for a in (graph.attachments(item) if listing is None else listing)
+              if a.get("isInline")]
     have = {r.get("name") for r in remote}
     wanted = {i.name for i in images}
     for r in remote if not keep_others else []:
