@@ -1,5 +1,5 @@
 Name:           waddlemail
-Version:        1.2.1
+Version:        1.3.0
 Release:        1%{?dist}
 Summary:        Linux mail client for Microsoft 365
 
@@ -44,6 +44,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 %{_datadir}/icons/hicolor/*/apps/waddlemail*
 
 %changelog
+* Mon Dec 28 2026 John Mish <jmish1987@gmail.com> - 1.3.0-1
+- Search operators in the quick filter: from:, to:, cc:, bcc:, subject:, body:, category:, after:, before:, on:, has:attachment, is:unread/read/flagged, importance:; quote values, - excludes, me is you
+- Advanced button next to the filter box: a form that reads and writes the same operator text
+- Search a folder, a whole mailbox (in:mailbox) or every mailbox (in:all), locally and on the server; results from several folders can be read, flagged, moved and deleted
+- Bcc recipients are stored (mail you sent); bcc:me on received mail means you were in neither To nor Cc. The first start re-downloads message headers once
+
 * Sun Dec 27 2026 John Mish <jmish1987@gmail.com> - 1.2.1-1
 - Fixed: a message could show twice in a folder when the server reported it under both kinds of id; they are merged as they arrive, and copies already stored are cleaned up on first start
 - Sending no longer holds the window: a send still going after a couple of seconds waits in the Outbox while it finishes (a refusal stays there with the reason)

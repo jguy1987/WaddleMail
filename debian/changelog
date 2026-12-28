@@ -1,3 +1,12 @@
+waddlemail (1.3.0) unstable; urgency=medium
+
+  * Search operators in the quick filter: from:, to:, cc:, bcc:, subject:, body:, category:, after:, before:, on:, has:attachment, is:unread/read/flagged, importance:; quote values, - excludes, me is you
+  * Advanced button next to the filter box: a form that reads and writes the same operator text
+  * Search a folder, a whole mailbox (in:mailbox) or every mailbox (in:all), locally and on the server; results from several folders can be read, flagged, moved and deleted
+  * Bcc recipients are stored (mail you sent); bcc:me on received mail means you were in neither To nor Cc. The first start re-downloads message headers once
+
+ -- John Mish <jmish1987@gmail.com>  Mon, 28 Dec 2026 14:00:00 +0000
+
 waddlemail (1.2.1) unstable; urgency=medium
 
   * Fixed: a message could show twice in a folder when the server reported it under both kinds of id; they are merged as they arrive, and copies already stored are cleaned up on first start

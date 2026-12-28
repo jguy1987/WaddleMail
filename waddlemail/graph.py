@@ -39,7 +39,8 @@ SYSTEM = ("syncissues", "conflicts", "localfailures", "serverfailures")
 # Folders that can't contain folders (Exchange refuses, and so does Outlook).
 NO_SUBFOLDERS = frozenset({"outbox", *SYSTEM})
 MESSAGE_FIELDS = (
-    "id,parentFolderId,conversationId,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+    "id,parentFolderId,conversationId,subject,from,toRecipients,ccRecipients,bccRecipients,"
+    "receivedDateTime,"
     "isRead,hasAttachments,importance,flag,bodyPreview,categories"
 )
 CONTACT_FIELDS = (
@@ -660,17 +661,33 @@ class GraphClient:
             w = w.replace('"', "").replace("\\", "").strip()
             if w:  # lower case, so a word like AND/OR/NOT isn't read as an operator
                 terms.append(w.lower() if w.upper() in ("AND", "OR", "NOT") else w)
-        if not terms:
+        return self.search_kql(folder_id, " AND ".join(terms), limit) if terms else []
+
+    def search_kql(self, folder_id: str | None, kql: str, limit: int = 250,
+                   fallback: str = "") -> list[dict]:
+        """`$search` with a KQL expression (see query.kql) in one folder, or in the whole
+        mailbox (every folder) when `folder_id` is None. If the server refuses it (400) and
+        there is a simpler `fallback` expression (without the date terms), that is tried."""
+        if not kql:
             return []
-        url = f"{self._root}/mailFolders/{quote(folder_id, safe='')}/messages"
-        params = {"$search": '"' + " AND ".join(terms) + '"', "$select": MESSAGE_FIELDS,
-                  "$top": 50}
-        out: list[dict] = []
-        for item in self._paged(url, params=params, headers=_prefer()):
-            out.append(item)
-            if len(out) >= limit:
-                break
-        return out
+        root = (f"{self._root}/mailFolders/{quote(folder_id, safe='')}/messages" if folder_id
+                else f"{self._root}/messages")
+
+        def run(expression: str) -> list[dict]:
+            out: list[dict] = []
+            params = {"$search": '"' + expression + '"', "$select": MESSAGE_FIELDS, "$top": 50}
+            for item in self._paged(root, params=params, headers=_prefer()):
+                out.append(item)
+                if len(out) >= limit:
+                    break
+            return out
+
+        try:
+            return run(kql)
+        except GraphError as exc:
+            if exc.status != 400 or not fallback or fallback == kql:
+                raise
+            return run(fallback)
 
     def update_message(self, message_id: str, changes: dict) -> None:
         """PATCH writable message properties, e.g. {"isRead": True}."""

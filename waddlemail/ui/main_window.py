@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QSystemTrayIcon, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .. import __version__, desktop, graph
+from .. import __version__, desktop, graph, query as search_query
 from ..attachments import Attachment, file_name, reconcile, reconcile_inline, unique_path
 from ..calendars import event_row as calendar_event_row
 from ..calendars import event_span
@@ -762,21 +762,42 @@ class MainWindow(QMainWindow):
                       title, f"Couldn't delete \"{row['name']}\".\n\n{msg}"))
 
     # -- message list ---------------------------------------------------
+    def _box_of(self, message_id: str):
+        """The mailbox a message is in. A search can list mail of other folders (and, with
+        `in:all`, other mailboxes) than the one open, so ask the message, not the folder."""
+        row = self.store.message_row(message_id)
+        box = self.mailboxes.for_folder(row["folder_id"]) if row is not None else None
+        return box or (self.mailboxes.for_folder(self._current_folder)
+                       if self._current_folder else None)
+
+    def _by_mailbox(self, ids: list[str]):
+        """`ids` grouped by their mailbox: [(mailbox, [id, ...]), ...]."""
+        groups: dict[str, tuple] = {}
+        for mid in ids:
+            box = self._box_of(mid)
+            if box is not None:
+                groups.setdefault(box.id, (box, []))[1].append(mid)
+        return list(groups.values())
+
     def _refresh_messages(self):
         if not self._current_folder:
             return
         self.msg_list.model_.set_colors(self.store.category_colors())
         words = self.filter_bar.search_text()
         hits = self._server_hits.get((self._current_folder, words)) if words else None
+        q = search_query.parse(words)
+        folders = self.store.folders_in_scope(self._current_folder, q.scope)
         rows = self.store.list_messages(self._current_folder, since=self._list_cutoff(),
-                                        also_ids=hits, **self.filter_bar.criteria())
+                                        also_ids=hits, folder_ids=folders,
+                                        **{**self.filter_bar.criteria(), "search": q})
         folder = self.store.folder_row(self._current_folder)
         if folder is not None and folder["well_known"] == "outbox" and not words:
             box = self.mailboxes.for_folder(self._current_folder)
             rows = self.store.outbox_rows(folder["mailbox_id"], folder["id"],
                                           box.display_name if box else "") + list(rows)
         self.msg_list.folder_id = self._current_folder  # for dragging messages out
-        self.msg_list.set_messages(rows, bool(folder) and folder["well_known"] in OUTGOING)
+        self.msg_list.set_messages(rows, bool(folder) and folder["well_known"] in OUTGOING
+                                   and folders is None)
         self._update_message_actions()
         self._update_older_bar()
         if not words:
@@ -792,20 +813,45 @@ class MainWindow(QMainWindow):
         self.filter_bar.set_count(len(rows), self._search_note if words else "")
 
     def _search_server(self):
-        """Ask the server for matches in the current folder, including mail whose body was
-        never downloaded or that is older than the sync window. Hits are stored like synced
-        mail, then shown alongside the local matches."""
+        """Ask the server for matches (in the current folder, or with `in:mailbox` / `in:all`
+        in every folder of one or all mailboxes), including mail whose body was never
+        downloaded or that is older than the sync window. Hits are stored like synced mail,
+        then shown alongside the local matches."""
         fid, words = self._current_folder, self.filter_bar.search_text()
         box = self.mailboxes.for_folder(fid) if fid else None
         if box is None or not words:
+            return
+        q = search_query.parse(words)
+        boxes = self.mailboxes.all() if q.scope == "all" else [box]
+        asks = []  # (mailbox, folder or None for every folder, KQL, KQL without dates)
+        for b in boxes:
+            me = [b.address or b.display_name]
+            kql = search_query.kql(q, me)
+            if kql:
+                asks.append((b, fid if q.scope == "folder" else None, kql,
+                             search_query.kql(q, me, dates=False)))
+        if not asks:  # nothing the server can look at (only flags, exclusions, ...)
+            self._search_note = ""
+            self.filter_bar.set_count(len(self._listed_ids()), "")
             return
         self._search_gen += 1
         gen = self._search_gen
 
         def job():
-            items = box.graph.search_messages(fid, words.split())
-            self.store.apply_message_changes(fid, items)
-            return gen, fid, words, [i["id"] for i in items]
+            ids: list[str] = []
+            failures: list[str] = []
+            for b, folder, kql, plain in asks:
+                try:
+                    items = b.graph.search_kql(folder, kql, fallback=plain)
+                except Exception as exc:  # one mailbox may be offline or refuse; show the rest
+                    log.info("server search failed for %s: %s", b.display_name, exc)
+                    failures.append(str(exc))
+                    continue
+                self.store.apply_message_changes(folder or fid, items)
+                ids += [i["id"] for i in items]
+            if failures and len(failures) == len(asks):
+                raise RuntimeError(failures[0])
+            return gen, fid, words, ids
 
         def done(payload):
             gen_, fid_, words_, ids = payload
@@ -925,7 +971,7 @@ class MainWindow(QMainWindow):
                 self._show_outbox_item(self.outbox_id(mid), self.msg_view)
             return
         row = self.store.message_row(mid)
-        box = self.mailboxes.for_folder(self._current_folder)
+        box = self._box_of(mid)
         if row is None or box is None:
             return
         self.msg_view.show_message(row)
@@ -956,7 +1002,7 @@ class MainWindow(QMainWindow):
             self.edit_outbox_item(self.outbox_id(mid))
             return
         row = self.store.message_row(mid)
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
+        box = self._box_of(mid)
         if row is None or box is None:
             return
         if not box.shared and self._is_draft(row):
@@ -1526,6 +1572,10 @@ class MainWindow(QMainWindow):
             return
         source = rows[0]["folder_id"]
         box = self.mailboxes.for_folder(source)
+        if len({self.store.folder_mailbox(r["folder_id"]) for r in rows}) > 1:
+            QMessageBox.information(parent or self, "Messages from several mailboxes",
+                                    "Select messages from one mailbox at a time.")
+            return
         if box is None:
             return
         ids = [r["id"] for r in rows]
@@ -1565,7 +1615,7 @@ class MainWindow(QMainWindow):
         moved = self.store.move_messages(box.id, ids, dest)
         if not moved:
             return
-        if source == self._current_folder:
+        if source == self._current_folder or self.filter_bar.scope() != "folder":
             selected = set(self.msg_list.selected_ids())
             self._refresh_messages()
             if selected & set(moved) and follow:
@@ -1604,6 +1654,10 @@ class MainWindow(QMainWindow):
             return False
         source = rows[0]["folder_id"]
         box = self.mailboxes.for_folder(source)
+        if len({self.store.folder_mailbox(r["folder_id"]) for r in rows}) > 1:
+            QMessageBox.information(parent or self, "Messages from several mailboxes",
+                                    "Select messages from one mailbox at a time.")
+            return False
         if box is None:
             return False
         ids = [r["id"] for r in rows]
@@ -1620,7 +1674,7 @@ class MainWindow(QMainWindow):
             return False
         follow = self.msg_list.neighbor_after(set(ids))
         gone = self.store.delete_messages(box.id, ids)
-        if source == self._current_folder:
+        if source == self._current_folder or self.filter_bar.scope() != "folder":
             selected = set(self.msg_list.selected_ids())
             self._refresh_messages()
             if selected & set(gone) and follow:
@@ -1763,16 +1817,12 @@ class MainWindow(QMainWindow):
             self.mark_read([self._current_message], True)
 
     def mark_read(self, ids: list[str], read: bool):
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
-        if box is None or not ids:
-            return
-        self._local_change(self.store.set_read(box.id, ids, read))
+        for box, group in self._by_mailbox(ids):
+            self._local_change(self.store.set_read(box.id, group, read))
 
     def set_flag(self, ids: list[str], status: str):
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
-        if box is None or not ids:
-            return
-        self._local_change(self.store.set_flag(box.id, ids, status))
+        for box, group in self._by_mailbox(ids):
+            self._local_change(self.store.set_flag(box.id, group, status))
 
     def _toggle_read(self, ids: list[str]):
         rows = [self.store.message_row(i) for i in ids]
@@ -1809,19 +1859,22 @@ class MainWindow(QMainWindow):
     def categorize(self, ids: list[str], name: str | None):
         """Put messages in a category (out of it, when they all are already); `name` None
         takes them out of every category."""
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
-        if box is None or not ids:
-            return
         rows = [r for r in map(self.store.message_row, ids) if r is not None]
+        if not rows:
+            return
         have = [category_names(r["categories"]) for r in rows]
-        if name is None:
-            changed = []
-            for r, h in zip(rows, have):
-                changed += self.store.set_message_categories(box.id, [r["id"]], remove=h)
-        elif should_add(have, name):
-            changed = self.store.set_message_categories(box.id, ids, add=[name])
-        else:
-            changed = self.store.set_message_categories(box.id, ids, remove=[name])
+        add = name is not None and should_add(have, name)
+        changed = []
+        for box, group in self._by_mailbox([r["id"] for r in rows]):
+            if name is None:
+                for r in rows:
+                    if r["id"] in group:
+                        changed += self.store.set_message_categories(
+                            box.id, [r["id"]], remove=category_names(r["categories"]))
+            elif add:
+                changed += self.store.set_message_categories(box.id, group, add=[name])
+            else:
+                changed += self.store.set_message_categories(box.id, group, remove=[name])
         self._local_change(changed)
 
     def set_task_category(self, ids: list[str], name: str, on: bool):

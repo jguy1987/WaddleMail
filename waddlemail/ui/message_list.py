@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QTreeView, QWidget,
 )
 
+from .. import query
 from ..categories import DEFAULT_COLOR, names as category_names, readable_on
 from ..store import recipients
 from . import dnd, iconset
@@ -1256,7 +1257,9 @@ class MessageListView(QTreeView):
 
 class FilterBar(QWidget):
     """Quick filter: Unread / Flagged / Attachment toggles plus one search box.
-    Every word typed must match the sender, recipients, subject, preview or body."""
+    Every word typed must match the sender, recipients, subject, preview or body; operators
+    (`from:`, `to:`, `cc:`, `bcc:`, `subject:`, `after:`, `in:all` ...) narrow it, and the
+    Advanced button is a form that writes them (see waddlemail.query)."""
     changed = Signal()
 
     def __init__(self, parent=None):
@@ -1275,9 +1278,21 @@ class FilterBar(QWidget):
         self.search.addAction(iconset.load("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setToolTip(
             "Every word must appear in the sender, recipients, subject or message text.\n"
+            "Operators: from: to: cc: bcc: subject: body: category: after: before: on: "
+            "has:attachment is:unread is:flagged importance: in:mailbox in:all\n"
+            "(a leading - excludes; quote values with spaces; me stands for you).\n"
             "Downloaded mail is searched at once; the server is searched too, to find mail "
             "that isn't stored on this computer. Esc clears.")
         lay.addWidget(self.search, 1)
+        self.advanced = QToolButton()
+        self.advanced.setText("Advanced")
+        self.advanced.setIcon(iconset.load("sliders-horizontal"))
+        self.advanced.setToolTip("Search by sender, recipients, subject, text, date…, "
+                                 "in this folder, this mailbox or all of them")
+        self.advanced.setAutoRaise(True)
+        self.advanced.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.advanced.clicked.connect(self.show_advanced)
+        lay.addWidget(self.advanced)
         self.sort_button = QToolButton()  # shown in compact mode, where there is no header
         self.sort_button.setAutoRaise(True)
         self.sort_button.setToolTip("Sort messages")
@@ -1308,10 +1323,22 @@ class FilterBar(QWidget):
         """Icon-only toggles and a Sort button, for a narrow list."""
         style = (Qt.ToolButtonStyle.ToolButtonIconOnly if on
                  else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        for b in (self.unread, self.flagged, self.attachments):
+        for b in (self.unread, self.flagged, self.attachments, self.advanced):
             b.setToolButtonStyle(style)
         self.sort_button.setVisible(on)
         self.count.setVisible(not on)
+
+    def show_advanced(self):
+        """The Advanced form, filled from the box; Search puts its text in the box."""
+        from .search_form import SearchForm
+        if getattr(self, "_form", None) is None:
+            self._form = SearchForm(self)
+            self._form.applied.connect(self.search.setText)
+        self._form.popup_at(self.advanced, self.search.text())
+
+    def scope(self) -> str:
+        """Where to look: "folder" (the one open), "mailbox" or "all" (`in:` operator)."""
+        return query.parse(self.search_text()).scope
 
     def focus_search(self):
         self.search.setFocus()

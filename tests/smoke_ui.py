@@ -71,9 +71,9 @@ def offline(self, url, params=None, headers=None, retries=5, method="GET", json=
     raise graph.GraphError("offline", 503)
 
 
-def server_search(self, folder_id, words, limit=250):
+def server_search(self, folder_id, kql, limit=250, fallback=""):
     """The server knows one old message that was never synced."""
-    if "kangaroo" in [w.lower() for w in words]:
+    if "kangaroo" in kql.lower():
         return [{"id": "old1", "parentFolderId": folder_id, "subject": "Kangaroo report 2019",
                  "receivedDateTime": "2019-03-01T10:00:00Z", "isRead": True,
                  "from": {"emailAddress": {"name": "Archive", "address": "a@x.com"}}}]
@@ -123,7 +123,7 @@ class FakeFolders:
 
 server = FakeFolders()
 graph.GraphClient._request = offline
-graph.GraphClient.search_messages = server_search
+graph.GraphClient.search_kql = server_search
 graph.GraphClient.list_folders = lambda self: server.list_folders(self)
 graph.GraphClient.create_folder = lambda self, name, parent_id=None: server.create(self, name, parent_id)
 graph.GraphClient.rename_folder = lambda self, fid, name: server.rename(self, fid, name)
@@ -313,6 +313,29 @@ def checks():
     check("old1" in ids() and "on server" in w.filter_bar.count.text(),
           "server search adds mail that was never synced")
     QTest.keyClick(w.filter_bar.search, Qt.Key.Key_Escape)
+    for text, want, what in (
+            ("from:priya", ["m1"], "search operator: from:"),
+            ("subject:offsite -from:marcus", ["m6"], "search operator: subject: and a -exclusion"),
+            ("has:attachment is:read", ["m4"], "search operators: has:attachment is:read"),
+            ("on:" + (now - dt.timedelta(hours=80)).astimezone().date().isoformat()
+             + " has:attachment", ["m4"], "search operator: on:<day>"),
+            ("to:me", [], "search operator: to:me (no recipients stored for these)"),
+            ("in:mailbox subject:budget", ["m1"], "search scope: in:mailbox")):
+        w.filter_bar.search.setText(text)
+        wait(400)
+        check(ids() == want, what + f"  {ids()}")
+    w.filter_bar.show_advanced()
+    form = w.filter_bar._form
+    check(form.isVisible() and form.scope.currentData() == "mailbox"
+          and form.subject.text() == "budget",
+          "Advanced search form opens filled from the search box")
+    form.sender.setText("priya")
+    form.apply()
+    check(w.filter_bar.search.text() == "from:priya subject:budget in:mailbox"
+          and not form.isVisible(), "Advanced search writes the operators into the box")
+    wait(400)
+    check(ids() == ["m1"], "...and searches")
+    w.filter_bar.clear()
     w.filter_bar.unread.setChecked(True)
     check(set(ids()) == unread(), "unread toggle")
     w.filter_bar.unread.setChecked(False)
