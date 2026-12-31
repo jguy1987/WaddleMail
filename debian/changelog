@@ -3,6 +3,7 @@ waddlemail (1.5.0) unstable; urgency=medium
   * A new look: rounded corners and soft glass-like panels throughout (toolbar, lists, tabs, menus, buttons, fields, scroll bars)
   * Light and dark themes: Preferences > General > Theme, either of the two or Match the system (it follows the desktop live); icons recolour at the next start
   * The empty reading pane follows the theme; message bodies stay on white, as the senders wrote them
+  * View > List density: Compact (as before), Spaced (more room round each row) or Informative (the start of each message under its subject)
 
  -- John Mish <jmish1987@gmail.com>  Thu, 31 Dec 2026 12:00:00 +0000
 

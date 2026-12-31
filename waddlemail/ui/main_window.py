@@ -57,7 +57,7 @@ from .event_editor import EventEditor, color_icon
 from .reminders import ReminderService, ReminderWindow
 from .folder_pane import FavoritesPane, FolderPane
 from .folder_picker import TOP, FolderPicker
-from .message_list import OUTGOING, FilterBar, MessageListView, OlderMailBar
+from .message_list import DENSITIES, OUTGOING, FilterBar, MessageListView, OlderMailBar
 from .message_view import MessageView, MessageWindow
 from . import theme
 from .preferences import PreferencesDialog
@@ -2173,6 +2173,9 @@ class MainWindow(QMainWindow):
         self._split_states = {"right": s.get("window/split_right"),
                               "bottom": s.get("window/split_bottom")}
         self.msg_list.restore_header(s.get("list/header"))
+        density = s.get("list/density")
+        self.msg_list.set_density(density)
+        self._density_actions[self.msg_list.density].setChecked(True)
         self._apply_list_options()
         self.act_filter_bar.setChecked(s.get("view/filter_bar"))
         self.filter_bar.setVisible(s.get("view/filter_bar"))
@@ -2195,6 +2198,7 @@ class MainWindow(QMainWindow):
         s.set("list/header", self.msg_list.header_state())
         s.set("view/reading_pane", self._pane_mode)
         s.set("view/filter_bar", self.act_filter_bar.isChecked())
+        s.set("list/density", self.msg_list.density)
         s.set("list/threads", self.act_threads.isChecked())
         s.set("list/date_groups", self.act_date_groups.isChecked())
         for win in list(self._windows):
@@ -2341,6 +2345,14 @@ class MainWindow(QMainWindow):
         self.act_filter_bar.toggled.connect(self._set_filter_bar)
         self.act_focus_filter = self._action("&Filter messages…", self._focus_filter,
                                              "Ctrl+Shift+K")
+        self._density_actions: dict[str, QAction] = {}
+        density_group = QActionGroup(self)
+        for key, label in DENSITIES:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.triggered.connect(lambda checked=False, k=key: self.msg_list.set_density(k))
+            density_group.addAction(act)
+            self._density_actions[key] = act
         self._pane_actions: dict[str, QAction] = {}
         group = QActionGroup(self)
         for mode, label in READING_PANE_MODES:
@@ -2484,6 +2496,9 @@ class MainWindow(QMainWindow):
         pane_menu = view_menu.addMenu("&Reading pane")
         for mode, _label in READING_PANE_MODES:
             pane_menu.addAction(self._pane_actions[mode])
+        density_menu = view_menu.addMenu("List &density")
+        for key, _label in DENSITIES:
+            density_menu.addAction(self._density_actions[key])
         view_menu.addAction(self.act_threads)
         view_menu.addAction(self.act_date_groups)
         view_menu.addAction(self.act_filter_bar)

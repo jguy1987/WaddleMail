@@ -48,6 +48,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 - A new look: rounded corners and soft glass-like panels throughout (toolbar, lists, tabs, menus, buttons, fields, scroll bars)
 - Light and dark themes: Preferences > General > Theme, either of the two or Match the system (it follows the desktop live); icons recolour at the next start
 - The empty reading pane follows the theme; message bodies stay on white, as the senders wrote them
+- View > List density: Compact (as before), Spaced (more room round each row) or Informative (the start of each message under its subject)
 
 * Mon Dec 28 2026 John Mish <jmish1987@gmail.com> - 1.3.1-1
 - Fixed: a sign-in that no longer works (expired or revoked) used to open a browser page from a background thread and hold every other request behind it, so message windows sat on "Loading…" for as long as that page was open; background requests now fail at once and the status indicator says "Sign-in needed"

@@ -16,6 +16,7 @@ DEFAULTS = {
     "view/reading_pane": "bottom", # right / bottom / off
     "view/filter_bar": True,       # quick filter bar above the message list
     "list/threads": True,          # group messages into conversations
+    "list/density": "compact",     # message list rows: compact / spaced / informative
     "list/date_groups": True,      # Today / Yesterday / ... headings when sorted by date
     "search/server": True,         # quick filter also searches the server
     "notify/new_mail": True,       # desktop notification when mail arrives in an Inbox
