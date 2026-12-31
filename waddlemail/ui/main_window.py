@@ -499,9 +499,14 @@ class MainWindow(QMainWindow):
         if inbox_id:  # (the sync this starts is skipped below)
             favorites = self.store.favorite_folders()
             if favorites and favorites[0]["id"] == inbox_id:
-                self.favorites.select_folder(inbox_id)  # the top favorite, in its own box
+                # The top favorite, in its own box. The pane may already show it as current
+                # (the populate above keeps the selection), and then selecting it again
+                # says nothing, so open its folder outright.
+                self.favorites.select_folder(inbox_id, emit=False)
+                self._favorite_selected(inbox_id)
             else:
-                self.folder_tree.select_folder(inbox_id)
+                self.folder_tree.select_folder(inbox_id, emit=False)
+                self._on_folder_selected(inbox_id)
         self._syncing = False
         if error:
             self.statusBar().showMessage(f"Couldn't sync, showing stored mail: {error}", 10_000)
