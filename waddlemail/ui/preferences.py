@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..settings import Settings
+from . import theme
 from .tray import MODES
 
 
@@ -82,12 +83,18 @@ class PreferencesDialog(QDialog):
                                   "doesn't follow the theme.")
         self.tray.toggled.connect(self.tray_icon.setEnabled)
         self.tray_icon.setEnabled(self.tray.isChecked())
+        self.theme = QComboBox()
+        for key, text in theme.MODES:
+            self.theme.addItem(text, key)
+        self.theme.setCurrentIndex(max(self.theme.findData(settings.get("view/theme")), 0))
+        self.theme.setToolTip("Light or dark. \"Match the system\" follows your desktop's choice.")
         self.splash = QCheckBox("Show the splash screen while starting")
         self.splash.setChecked(settings.get("view/splash"))
         self.reminders = QCheckBox("Show event reminders")
         self.reminders.setChecked(settings.get("reminders/enabled"))
         for box in (self.notify, self.reminders, self.tray, self.close_to_tray):
             f.addRow(box)
+        f.addRow("Theme:", self.theme)
         f.addRow("Tray icon:", self.tray_icon)
         f.addRow(self.splash)
         tabs.addTab(general, "General")
@@ -282,6 +289,7 @@ class PreferencesDialog(QDialog):
         s.set("tray/show", self.tray.isChecked())
         s.set("tray/close_to_tray", self.close_to_tray.isChecked())
         s.set("tray/icon", self.tray_icon.currentData())
+        s.set("view/theme", self.theme.currentData())
         s.set("view/splash", self.splash.isChecked())
         s.set("reminders/enabled", self.reminders.isChecked())
         s.set("sync/window_days", self.sync_window.days())

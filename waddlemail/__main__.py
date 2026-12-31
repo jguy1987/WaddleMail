@@ -52,13 +52,17 @@ def main() -> int:
         icon.addFile(str(desktop.icon_png(size)), QSize(size, size))
     app.setWindowIcon(icon)
 
+    from .settings import Settings
+    settings = Settings()
+    from .ui import theme
+    theme.apply(settings.get("view/theme"))
+    theme.follow_system(lambda: settings.get("view/theme"))
+
     from . import instance
     files = instance.to_paths(args)
     if files and instance.send_to_running(files):
         return 0  # the WaddleMail already running opens them
 
-    from .settings import Settings
-    settings = Settings()
     splash = None
     if settings.get("view/splash"):
         from .ui.splash import Splash

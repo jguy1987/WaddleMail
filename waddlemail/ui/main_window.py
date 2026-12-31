@@ -59,6 +59,7 @@ from .folder_pane import FavoritesPane, FolderPane
 from .folder_picker import TOP, FolderPicker
 from .message_list import OUTGOING, FilterBar, MessageListView, OlderMailBar
 from .message_view import MessageView, MessageWindow
+from . import theme
 from .preferences import PreferencesDialog
 from .render import placeholder
 from .status_indicator import StatusIndicator
@@ -3542,6 +3543,9 @@ class MainWindow(QMainWindow):
 
     def _apply_settings(self):
         s = self.settings
+        if theme.apply(s.get("view/theme")):
+            self.statusBar().showMessage(
+                "Restart WaddleMail to recolour the icons for the new theme", 8000)
         self.mailboxes.configure(s.download_days() or 36500,
                                  s.get("cache/max_mb") * 1024 * 1024)
         self.timer.setInterval(s.get("sync/interval_min") * 60_000)
