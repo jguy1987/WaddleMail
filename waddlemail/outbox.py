@@ -188,6 +188,13 @@ def deliver(graph: GraphClient, p: dict) -> None:
             sending = True
             with _step("send the draft"):
                 graph.send_draft(draft_id)
+            if deferred:  # ask where it went: the server should be holding it
+                sending = False
+                try:
+                    p["server_says"] = graph.where_is(draft_id)
+                except Exception as exc:  # (only for the report: the send itself worked)
+                    p["server_says"] = f"couldn't check ({exc})"
+                log.info("send: scheduled message %s: %s", draft_id[-8:], p["server_says"])
     except Exception as exc:
         if sending and possibly_sent(exc):
             p["maybe_sent"] = time.time()

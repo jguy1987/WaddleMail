@@ -2322,6 +2322,28 @@ def delay_checks():
     check(not st.outbox_items() and [m["subject"] for m in out.sent] == ["Held back"],
           "when the delay is over it goes out")
 
+    # a message taken out of the Outbox to edit isn't lost when its window is closed
+    w.settings.set("send/delay_sec", 30)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Keep me")
+    win.act_send.trigger()
+    wait(400)
+    w.edit_outbox_item(st.outbox_items()[-1]["id"])
+    wait(300)
+    back = compose_windows()[-1]
+    check(not [i for i in st.outbox_items() if "Keep me" in i["payload"]]
+          and back.back_to_outbox is not None, "editing an Outbox message takes it out...")
+    w._put_back_in_outbox(back)
+    check(any("Keep me" in i["payload"] for i in st.outbox_items()),
+          "...and closing it without sending puts it back")
+    back.sent = True
+    back.close()
+    for i in st.outbox_items():
+        if "Keep me" in i["payload"]:
+            st.outbox_remove(i["id"])
+
     w.settings.set("send/delay_sec", 0)
     w.new_mail(to=["Ana Ruiz <ana@x.com>"])
     wait(200)

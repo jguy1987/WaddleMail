@@ -34,7 +34,15 @@ def main() -> int:
         print(USAGE)
         return 0
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    from logging.handlers import RotatingFileHandler
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:  # a log in the data folder too, for working out what happened after the fact
+        handlers.append(RotatingFileHandler(config.data_dir() / "waddlemail.log",
+                                            maxBytes=500_000, backupCount=2))
+    except OSError:
+        pass
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s",
+                        handlers=handlers)
 
     from PySide6.QtCore import QSize
     from PySide6.QtGui import QIcon

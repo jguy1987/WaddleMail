@@ -62,6 +62,7 @@ class ComposeWindow(QMainWindow):
         self.sent = False
         self.draft_id: str | None = None  # once saved to Drafts
         self.deliver_at: float | None = None  # Send later: when the server delivers it
+        self.back_to_outbox = None  # set when taken out of the Outbox: puts it back (callable)
         self.had_pictures = False  # a saved draft has had inline pictures (see MainWindow)
         self.mailbox_id: str | None = None  # where it goes out from, if not From's account
         self.resize(820, 700)
@@ -393,6 +394,22 @@ class ComposeWindow(QMainWindow):
             QMessageBox.warning(self, "Attach", "Not attached:\n" + "\n".join(refused))
 
     def closeEvent(self, event):
+        if not self.sent and self.back_to_outbox is not None:
+            # Taken out of the Outbox to edit: closing must not lose it.
+            box = QMessageBox(QMessageBox.Icon.Question, "Close message",
+                              "This message was waiting in the Outbox. Put it back?", parent=self)
+            keep = box.addButton("Put back in Outbox", QMessageBox.ButtonRole.AcceptRole)
+            discard = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is keep:
+                self.back_to_outbox(self)
+            elif box.clickedButton() is not discard:
+                event.ignore()
+                return
+            self.sent = True
+            super().closeEvent(event)
+            return
         if self.sent or not self.is_dirty():
             super().closeEvent(event)
             return

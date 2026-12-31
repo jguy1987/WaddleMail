@@ -2734,8 +2734,8 @@ class MainWindow(QMainWindow):
             if p["deliver_at"]:
                 when = dt.datetime.fromtimestamp(p["deliver_at"]).strftime("%a %b %d, %H:%M")
                 self.statusBar().showMessage(
-                    f"Scheduled: \"{title}\" goes out {when} (it waits in the Outbox "
-                    "on the server; delete it there to cancel)", 10_000)
+                    f"Scheduled: \"{title}\" for {when}. The server has it "
+                    f"{p.get('server_says', '(not checked)')}", 20_000)
             else:
                 self.statusBar().showMessage(f"Sent: {title}", 5000)
             self._answered(p)
@@ -2912,6 +2912,7 @@ class MainWindow(QMainWindow):
                         self.store.outbox_update(item["id"], p, str(exc), refused=True)
                         refused.append((p["subject"], str(exc)))
                     continue
+                log.info("outbox: %r sent (%s)", p["subject"], p.get("server_says", "-"))
                 self.store.outbox_remove(item["id"])
                 drop_files(p)
                 sent.append(p)
@@ -3005,6 +3006,7 @@ class MainWindow(QMainWindow):
         win.mailbox_id = p["mailbox_id"]
         win.kind, win.draft_id = p["kind"], p["draft_id"]
         win.deliver_at = p.get("deliver_at")
+        win.back_to_outbox = self._put_back_in_outbox
         win.original = original if original is not None else (
             {"id": p["original_id"]} if p["original_id"] else None)
         win.originals_known = p["originals_known"]
@@ -3013,9 +3015,23 @@ class MainWindow(QMainWindow):
                  resolve_cids(p["body"], {i.content_id.lower(): (i.content_type, i.data)
                                           for i in pictures_of(p)}) if p["html"] else p["body"],
                  attachments_of(p))
+        log.info("outbox: %r taken out to edit", p["subject"])
         self.store.outbox_remove(item_id)  # (its files stay: the window uses them)
         self._outbox_changed()
         self.statusBar().showMessage("Taken out of the Outbox to edit: Send to send it", 6000)
+
+    def _put_back_in_outbox(self, win: ComposeWindow):
+        """A message taken out of the Outbox to edit, closed without sending: back it goes,
+        as it is now."""
+        box = self._sending_box(win)
+        if box is None:
+            return
+        p = self._payload(box, win)
+        keep_files(p, self._outbox_folder())
+        self.store.outbox_add(box.id, p)
+        log.info("outbox: %r put back", p["subject"])
+        self._outbox_changed()
+        self.statusBar().showMessage("Put back in the Outbox", 4000)
 
     # -- calendar ------------------------------------------------------------
     def _calendar_boxes(self):

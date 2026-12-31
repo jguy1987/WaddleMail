@@ -74,6 +74,9 @@ class Server:
             raise GraphError(self.refuse, 400)
         self.sent.append(did)
 
+    def where_is(self, did):
+        return "in the Outbox, send time 2027-01-15T08:00:00Z"
+
     def sent_with_mark(self, mark, folders=("sentitems",)):
         self._check()
         sent = self.mail + [self.drafts[d]["message"] for d in self.sent]
@@ -210,6 +213,7 @@ def test_a_message_for_later_goes_through_a_draft_with_the_server_send_time():
     p = make_payload("a", outgoing(), deliver_at=1_800_000_000)  # 2027-01-15 08:00:00 UTC
     deliver(s, p)
     assert not s.mail and s.sent == ["d1"]  # (a plain message would have gone straight out)
+    assert p["server_says"].startswith("in the Outbox")  # (the server is asked where it went)
     props = {e["id"]: e["value"] for e in s.drafts["d1"]["message"]["singleValueExtendedProperties"]}
     assert props["SystemTime 0x3FEF"] == "2027-01-15T08:00:00Z"
 

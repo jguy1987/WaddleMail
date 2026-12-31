@@ -876,6 +876,33 @@ class GraphClient:
         self._request(f"{self._root}/messages/{quote(draft_id, safe='')}/send", method="POST",
                       once=True)
 
+    def where_is(self, message_id: str) -> str:
+        """Where a message we just sent is now, in words (for a message held for later
+        delivery: it should be in the Outbox, with its send time)."""
+        try:
+            m = self._request(f"{self._root}/messages/{quote(message_id, safe='')}",
+                              params={"$select": "parentFolderId,isDraft,sentDateTime",
+                                      "$expand": f"singleValueExtendedProperties($filter=id eq "
+                                                 f"'{DEFERRED_SEND}')"},
+                              headers=_prefer())
+        except GraphError as exc:
+            if exc.status == 404:
+                return "not found anywhere on the server"
+            raise
+        folder = "another folder"
+        for name, label in (("outbox", "the Outbox"), ("sentitems", "Sent Items"),
+                            ("drafts", "Drafts")):
+            try:
+                fid = self._request(f"{self._root}/mailFolders/{name}",
+                                    params={"$select": "id"})["id"]
+            except GraphError:
+                continue
+            if fid == m.get("parentFolderId"):
+                folder = label
+                break
+        due = next((p["value"] for p in m.get("singleValueExtendedProperties", [])), None)
+        return f"in {folder}" + (f", send time {due}" if due else ", no send time set")
+
     def sent_with_mark(self, mark: str, folders: tuple = ("sentitems",)) -> bool:
         """Whether Sent Items (and any other `folders`: the Outbox, for a message held for
         later delivery) has the message we marked with `mark` (SEND_MARK)."""
