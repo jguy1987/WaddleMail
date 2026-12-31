@@ -83,6 +83,14 @@ class PreferencesDialog(QDialog):
                                   "doesn't follow the theme.")
         self.tray.toggled.connect(self.tray_icon.setEnabled)
         self.tray_icon.setEnabled(self.tray.isChecked())
+        self.delay = QComboBox()
+        for secs, text in ((0, "Send immediately"), (5, "5 seconds"), (10, "10 seconds"),
+                           (30, "30 seconds"), (60, "1 minute")):
+            self.delay.addItem(text, secs)
+        self.delay.setCurrentIndex(max(self.delay.findData(settings.get("send/delay_sec")), 0))
+        self.delay.setToolTip("Keep each message in the Outbox for this long, with an Undo "
+                              "button, before it goes out. (To send at a set time, even with "
+                              "WaddleMail closed, use \"Send later\" in the message window.)")
         self.theme = QComboBox()
         for key, text in theme.MODES:
             self.theme.addItem(text, key)
@@ -94,6 +102,7 @@ class PreferencesDialog(QDialog):
         self.reminders.setChecked(settings.get("reminders/enabled"))
         for box in (self.notify, self.reminders, self.tray, self.close_to_tray):
             f.addRow(box)
+        f.addRow("Delay sending:", self.delay)
         f.addRow("Theme:", self.theme)
         f.addRow("Tray icon:", self.tray_icon)
         f.addRow(self.splash)
@@ -289,6 +298,7 @@ class PreferencesDialog(QDialog):
         s.set("tray/show", self.tray.isChecked())
         s.set("tray/close_to_tray", self.close_to_tray.isChecked())
         s.set("tray/icon", self.tray_icon.currentData())
+        s.set("send/delay_sec", self.delay.currentData())
         s.set("view/theme", self.theme.currentData())
         s.set("view/splash", self.splash.isChecked())
         s.set("reminders/enabled", self.reminders.isChecked())

@@ -102,6 +102,9 @@ class GraphError(Exception):
 
 # A hidden mark on every message we send (a MAPI named property), so a send that may or may not
 # have reached the server can be looked for in Sent Items before trying again.
+# Exchange's "deferred send time" (PidTagDeferredSendTime): a message sent with it set waits in
+# the server's Outbox and is delivered at that time, whether or not any client is running.
+DEFERRED_SEND = "SystemTime 0x3FEF"
 SEND_MARK = "String {6f1c3a52-8d2e-4b7a-9c41-5e0f2d7a9b13} Name WaddleMailSendId"
 
 
@@ -873,13 +876,17 @@ class GraphClient:
         self._request(f"{self._root}/messages/{quote(draft_id, safe='')}/send", method="POST",
                       once=True)
 
-    def sent_with_mark(self, mark: str) -> bool:
-        """Whether Sent Items has the message we marked with `mark` (SEND_MARK)."""
+    def sent_with_mark(self, mark: str, folders: tuple = ("sentitems",)) -> bool:
+        """Whether Sent Items (and any other `folders`: the Outbox, for a message held for
+        later delivery) has the message we marked with `mark` (SEND_MARK)."""
         flt = (f"singleValueExtendedProperties/Any(ep: ep/id eq '{SEND_MARK}' "
                f"and ep/value eq '{mark}')")
-        data = self._request(f"{self._root}/mailFolders/sentitems/messages",
-                             params={"$filter": flt, "$select": "id", "$top": 1})
-        return bool(data.get("value"))
+        for folder in folders:
+            data = self._request(f"{self._root}/mailFolders/{folder}/messages",
+                                 params={"$filter": flt, "$select": "id", "$top": 1})
+            if data.get("value"):
+                return True
+        return False
 
     def get_draft(self, message_id: str) -> dict:
         """What is needed to go on writing a draft: subject, recipients (Bcc too: the list

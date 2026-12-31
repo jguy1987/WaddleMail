@@ -23,6 +23,7 @@ DEFAULTS = {
     "tray/show": True,             # icon in the system tray / status area
     "tray/close_to_tray": False,   # closing the window keeps WaddleMail running in the tray
     "tray/icon": "auto",           # its colour: auto (follow the theme) / light / dark / system
+    "send/delay_sec": 0,           # keep a sent message in the Outbox this long, to take it back
     "view/theme": "system",        # look: system / light / dark
     "view/splash": True,           # splash screen while starting
     "reminders/enabled": True,     # event reminders (window + notification)

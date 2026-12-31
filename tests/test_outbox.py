@@ -74,7 +74,7 @@ class Server:
             raise GraphError(self.refuse, 400)
         self.sent.append(did)
 
-    def sent_with_mark(self, mark):
+    def sent_with_mark(self, mark, folders=("sentitems",)):
         self._check()
         sent = self.mail + [self.drafts[d]["message"] for d in self.sent]
         return any(p["value"] == mark for m in sent
@@ -203,3 +203,36 @@ def test_sending_is_not_repeated_after_a_server_error():
     except GraphError as exc:
         assert exc.status == 503
     assert len(calls) == 1  # (it may have been sent: the Outbox looks before trying again)
+
+
+def test_a_message_for_later_goes_through_a_draft_with_the_server_send_time():
+    s = Server()
+    p = make_payload("a", outgoing(), deliver_at=1_800_000_000)  # 2027-01-15 08:00:00 UTC
+    deliver(s, p)
+    assert not s.mail and s.sent == ["d1"]  # (a plain message would have gone straight out)
+    props = {e["id"]: e["value"] for e in s.drafts["d1"]["message"]["singleValueExtendedProperties"]}
+    assert props["SystemTime 0x3FEF"] == "2027-01-15T08:00:00Z"
+
+
+def test_a_plain_message_has_no_send_time():
+    p = make_payload("a", outgoing())
+    assert all(e["id"] != "SystemTime 0x3FEF" for e in p["message"]["singleValueExtendedProperties"])
+
+
+def test_a_held_message_is_not_ready_until_its_delay_is_over():
+    p = make_payload("a", outgoing(), hold_until=1e9)
+    assert not ready(p, now=1e9 - 1)
+    assert ready(p, now=1e9)
+    assert ready(make_payload("a", outgoing()), now=1e9)
+
+
+def test_held_and_scheduled_messages_say_so_in_the_outbox(tmp_path):
+    import time
+    st = make_store(tmp_path)
+    st.add_mailbox("a", "a", None, "me@x.com")
+    held = make_payload("a", outgoing(), hold_until=time.time() + 30)
+    later = make_payload("a", outgoing(), deliver_at=time.time() + 86400)
+    st.outbox_add("a", held)
+    st.outbox_add("a", later)
+    notes = [r["preview"] for r in st.outbox_rows("a", "outbox-folder", "me@x.com")]
+    assert notes[0].startswith("Sending in ") and notes[1].startswith("Scheduled for ")

@@ -20,8 +20,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSplitter,
-    QStackedWidget, QSystemTrayIcon, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSplitter,
+    QPushButton, QStackedWidget, QSystemTrayIcon, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import __version__, desktop, graph, query as search_query
@@ -162,6 +162,24 @@ class MainWindow(QMainWindow):
         self.status.clicked.connect(self._status_clicked)
         self.status.connection_changed.connect(self._connection_changed)
         self.statusBar().addPermanentWidget(self.status)
+        # The countdown (with Undo) for a message held in the Outbox before it goes out.
+        self._hold_item = self._hold_until = self._hold_title = None
+        self._hold_bar = QWidget()
+        hold_lay = QHBoxLayout(self._hold_bar)
+        hold_lay.setContentsMargins(0, 0, 0, 0)
+        self._hold_label = QLabel()
+        undo = QPushButton("Undo")
+        undo.clicked.connect(self._undo_hold)
+        hold_lay.addWidget(self._hold_label)
+        hold_lay.addWidget(undo)
+        self.statusBar().addPermanentWidget(self._hold_bar)
+        self._hold_bar.hide()
+        self._hold_tick = QTimer(self)
+        self._hold_tick.setInterval(500)
+        self._hold_tick.timeout.connect(self._tick_hold)
+        self._hold_timer = QTimer(self)  # the delay of the next held message is over
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self.flush_outbox)
         graph.status_hook = self.status.report
         self.mailboxes.progress = self.status.progress
 
@@ -513,6 +531,7 @@ class MainWindow(QMainWindow):
         else:
             self.status.synced()
         self.timer.start()
+        self._schedule_holds()
         self._notify_new(new)  # mail that arrived while WaddleMail was closed
         self.contacts_timer.start()
         self.refresh_contacts()
@@ -2613,7 +2632,7 @@ class MainWindow(QMainWindow):
                             win.original["id"] if win.original is not None and not win.detached
                             else None,
                             win.draft_id, win.attachments.items(), win.originals_known,
-                            win.has_had_attachments, win.had_pictures)
+                            win.has_had_attachments, win.had_pictures, win.deliver_at)
 
     @staticmethod
     def _saved(win: ComposeWindow, p: dict):
@@ -2639,7 +2658,18 @@ class MainWindow(QMainWindow):
             return
         p = self._payload(box, win)
         win.act_send.setEnabled(False)
+        win.act_later.setEnabled(False)
         title = p["subject"] or "(no subject)"
+        delay = 0 if p["deliver_at"] else self.settings.get("send/delay_sec")
+        if delay:  # wait in the Outbox first, so it can be taken back
+            p["hold_until"] = time.time() + delay
+            keep_files(p, self._outbox_folder())
+            item = self.store.outbox_add(box.id, p)
+            win.sent = True  # (closes without asking)
+            win.close()
+            self._outbox_changed()
+            self._show_hold(item, title, p["hold_until"])
+            return
         state = {"item": None, "over": False}  # the Outbox item it waits in; finished?
         started = time.perf_counter()
 
@@ -2701,7 +2731,13 @@ class MainWindow(QMainWindow):
                 self._outbox_changed()
                 return
             self._outbox_changed()
-            self.statusBar().showMessage(f"Sent: {title}", 5000)
+            if p["deliver_at"]:
+                when = dt.datetime.fromtimestamp(p["deliver_at"]).strftime("%a %b %d, %H:%M")
+                self.statusBar().showMessage(
+                    f"Scheduled: \"{title}\" goes out {when} (it waits in the Outbox "
+                    "on the server; delete it there to cancel)", 10_000)
+            else:
+                self.statusBar().showMessage(f"Sent: {title}", 5000)
             self._answered(p)
             QTimer.singleShot(5000, self.sync_current)  # the reply mark, Sent Items
 
@@ -2721,6 +2757,7 @@ class MainWindow(QMainWindow):
                     "Outbox: open it there to fix it, then send it again.")
                 return
             win.act_send.setEnabled(True)
+            win.act_later.setEnabled(True)
             self._saved(win, p)  # (a draft may have been made: the next try reuses it)
             win.draft_id = p["draft_id"]
             QMessageBox.warning(win, "Send", f"The message wasn't sent.\n\n{msg}")
@@ -2882,6 +2919,7 @@ class MainWindow(QMainWindow):
 
         def done(result):
             self._flushing = False
+            self._schedule_holds()
             sent, refused = result
             for p in sent:
                 self._answered(p)
@@ -2898,8 +2936,45 @@ class MainWindow(QMainWindow):
 
         def failed(_msg):
             self._flushing = False
+            self._schedule_holds()
 
         self._run(job, done, on_failed=failed, activity="Sending Outbox…")
+
+    # -- delayed sending ---------------------------------------------------------
+    def _schedule_holds(self):
+        """Wake up when the next held message's delay is over, to send it."""
+        now = time.time()
+        due = [h for i in self.store.outbox_items(refused=False)
+               if (h := json.loads(i["payload"]).get("hold_until", 0))]
+        if not due:
+            self._hold_timer.stop()
+            return
+        self._hold_timer.start(max(int((min(due) - now) * 1000), 0) + 300)
+
+    def _show_hold(self, item_id: int, title: str, until: float):
+        """A line in the status bar with a countdown and Undo, for the message just sent."""
+        self._hold_item, self._hold_title, self._hold_until = item_id, title, until
+        self._hold_bar.show()
+        self._tick_hold()
+        self._hold_tick.start()
+        self._schedule_holds()
+
+    def _tick_hold(self):
+        left = int(self._hold_until - time.time()) + 1
+        item = self.store.outbox_item(self._hold_item) if self._hold_item else None
+        if item is None or left <= 0:
+            self._hold_tick.stop()
+            self._hold_bar.hide()
+            self._hold_item = None
+            return
+        self._hold_label.setText(f"Sending \"{self._hold_title}\" in {left} s")
+
+    def _undo_hold(self):
+        item, self._hold_item = self._hold_item, None
+        self._hold_tick.stop()
+        self._hold_bar.hide()
+        if item is not None:
+            self.edit_outbox_item(item)  # back in a compose window, as you left it
 
     def _show_outbox_item(self, item_id: int, view):
         """A waiting message in the reader: as it will go out."""
@@ -2929,6 +3004,7 @@ class MainWindow(QMainWindow):
                                              if b.id == p["mailbox_id"]), None))
         win.mailbox_id = p["mailbox_id"]
         win.kind, win.draft_id = p["kind"], p["draft_id"]
+        win.deliver_at = p.get("deliver_at")
         win.original = original if original is not None else (
             {"id": p["original_id"]} if p["original_id"] else None)
         win.originals_known = p["originals_known"]

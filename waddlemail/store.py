@@ -1541,8 +1541,17 @@ class Store:
             p = json.loads(item["payload"])
             row = dict.fromkeys(cols)
             text = body_text("html" if p["html"] else "text", p["body"])
-            note = (f"Not sent: {item['error']}" if item["refused"] else
-                    "Waiting to be sent" + (f" ({item['error']})" if item["error"] else ""))
+            now = time.time()
+            if item["refused"]:
+                note = f"Not sent: {item['error']}"
+            elif p.get("hold_until", 0) > now:
+                note = f"Sending in {int(p['hold_until'] - now) + 1} s (open it to take it back)"
+            elif p.get("deliver_at") and p["deliver_at"] > now:
+                when = dt.datetime.fromtimestamp(p["deliver_at"]).strftime("%a %b %d, %H:%M")
+                note = f"Scheduled for {when}, not on the server yet" + (
+                    f" ({item['error']})" if item["error"] else "")
+            else:
+                note = "Waiting to be sent" + (f" ({item['error']})" if item["error"] else "")
             row.update(id=f"outbox:{item['id']}", folder_id=folder_id, subject=p["subject"],
                        sender_name=me, sender_addr=me, received=item["created"], is_read=1,
                        has_attachments=int(bool(p["attachments"])),

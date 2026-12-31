@@ -32,7 +32,7 @@ import requests
 from .attachments import Attachment, reconcile, reconcile_inline
 from .auth import AuthError
 from .compose import Outgoing
-from .graph import SEND_MARK, GraphClient, GraphError
+from .graph import DEFERRED_SEND, SEND_MARK, GraphClient, GraphError
 from .inline import InlineImage, cid_refs
 
 log = logging.getLogger(__name__)
@@ -80,18 +80,28 @@ def possibly_sent(exc: BaseException) -> bool:
 
 
 def ready(p: dict, now: float | None = None) -> bool:
-    """Whether to try it now (not while a send that may have got through settles)."""
-    return (now or time.time()) - p.get("maybe_sent", 0) >= SETTLE
+    """Whether to try it now: not while it is held back (the delay before sending, so it can
+    still be taken back), nor while a send that may have got through settles."""
+    now = now or time.time()
+    return now >= p.get("hold_until", 0) and now - p.get("maybe_sent", 0) >= SETTLE
 
 
 def make_payload(mailbox_id: str, out: Outgoing, kind: str = "new",
                  original_id: str | None = None, draft_id: str | None = None,
                  attachments: list[Attachment] | None = None, originals_known: bool = True,
-                 has_had_attachments: bool = False, had_pictures: bool = False) -> dict:
+                 has_had_attachments: bool = False, had_pictures: bool = False,
+                 deliver_at: float | None = None, hold_until: float | None = None) -> dict:
+    """`deliver_at` (epoch seconds): the server holds the message and delivers it then, even
+    with WaddleMail closed. `hold_until`: WaddleMail itself keeps it in the Outbox until then."""
     mark = uuid.uuid4().hex
     message = out.graph_message()
     message["singleValueExtendedProperties"] = [{"id": SEND_MARK, "value": mark}]
+    if deliver_at:
+        message["singleValueExtendedProperties"].append(
+            {"id": DEFERRED_SEND, "value": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                          time.gmtime(deliver_at))})
     return {
+        "deliver_at": deliver_at, "hold_until": hold_until or 0,
         "mailbox_id": mailbox_id, "kind": kind, "original_id": original_id, "mark": mark,
         "draft_id": draft_id, "message": message,
         "subject": out.subject, "html": out.html, "body": out.body,
@@ -155,8 +165,10 @@ def write_draft(graph: GraphClient, p: dict) -> str:
 def deliver(graph: GraphClient, p: dict) -> None:
     """Send the message `p`. Raises on failure; transient() says whether to try again, and
     the payload's "maybe_sent" says when it failed in a way that may have got through."""
-    if p["tried"] and p.get("mark") and graph.sent_with_mark(p["mark"]):
-        return  # an earlier try got through after all
+    deferred = bool(p.get("deliver_at"))
+    if p["tried"] and p.get("mark") and graph.sent_with_mark(
+            p["mark"], ("sentitems", "outbox") if deferred else ("sentitems",)):
+        return  # an earlier try got through after all (a held one: it's waiting on the server)
     if p["tried"]:
         # An earlier try may have uploaded files without learning their ids: find them on
         # the draft by name and size rather than uploading them again.
@@ -167,7 +179,7 @@ def deliver(graph: GraphClient, p: dict) -> None:
     sending = False  # (only a failure of the sending request itself may have got through)
     try:
         if p["original_id"] is None and p["draft_id"] is None and not p["attachments"] \
-                and not p["inline"]:
+                and not p["inline"] and not deferred:  # (a held one goes through a draft)
             sending = True
             with _step("sendMail"):
                 graph.send_mail(p["message"])  # a plain new message: straight out

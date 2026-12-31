@@ -396,6 +396,7 @@ def checks():
     slow_send_checks()
     picture_checks()
     outbox_checks()
+    delay_checks()
     tasks_checks()
     account_checks()
     organize_checks()
@@ -1239,7 +1240,7 @@ class FakeOutbox:
                                                   {"id": f"resp{len(self.responses)}"})[1]
         G.update_message = lambda c, mid, changes: self.updates.append((mid, changes))
         G.send_draft = lambda c, did: self.sent_drafts.append(did)
-        G.sent_with_mark = lambda c, mark: any(
+        G.sent_with_mark = lambda c, mark, folders=(): any(
             p["value"] == mark for m in self.sent
             for p in m.get("singleValueExtendedProperties", []))
 
@@ -2282,6 +2283,58 @@ def big_folder_checks():
           and (first.row["size"] or 0) <= (lv.model_.root.children[1].row["size"] or 0),
           "...sorting by another column keeps the selection")
     lv.deleteLater()
+
+
+def delay_checks():
+    """Delay sending (hold in the Outbox, Undo) and Send later (the server's send time)."""
+    import json
+    import time
+    out = FakeOutbox()
+    out.install()
+    w.settings.set("send/delay_sec", 30)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Held back")
+    win.act_send.trigger()
+    wait(500)
+    [item] = st.outbox_items()
+    p = json.loads(item["payload"])
+    check(win not in compose_windows() and p["hold_until"] > time.time() + 20 and not out.sent
+          and w._hold_bar.isVisible() and "Held back" in w._hold_label.text(),
+          "a delayed send waits in the Outbox with a countdown and Undo")
+    w.flush_outbox()
+    wait(500)
+    check(len(st.outbox_items()) == 1 and not out.sent, "...and isn't sent while held")
+    w._undo_hold()
+    wait(300)
+    back = compose_windows()[-1]
+    check(not st.outbox_items() and back.subject.text() == "Held back"
+          and not w._hold_bar.isVisible(), "Undo takes it back to the message window")
+    back.act_send.trigger()
+    wait(300)
+    item = st.outbox_items()[0]
+    p = json.loads(item["payload"])
+    p["hold_until"] = time.time() - 1  # (the delay is over)
+    st.outbox_update(item["id"], p, None)
+    w.flush_outbox()
+    wait(800)
+    check(not st.outbox_items() and [m["subject"] for m in out.sent] == ["Held back"],
+          "when the delay is over it goes out")
+
+    w.settings.set("send/delay_sec", 0)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Scheduled")
+    when = time.time() + 86400
+    win._send(when)
+    wait(800)
+    check(len(out.sent) == 1 and len(out.sent_drafts) == 1 and not st.outbox_items()
+          and any(e["id"] == "SystemTime 0x3FEF"
+                  for e in out.drafts[-1]["singleValueExtendedProperties"])
+          and "Scheduled" in w.statusBar().currentMessage(),
+          "Send later hands the server a draft with a send time")
 
 
 def _ink(img, x0: int, x1: int) -> int:

@@ -61,6 +61,7 @@ class ComposeWindow(QMainWindow):
         self._signature = signature
         self.sent = False
         self.draft_id: str | None = None  # once saved to Drafts
+        self.deliver_at: float | None = None  # Send later: when the server delivers it
         self.had_pictures = False  # a saved draft has had inline pictures (see MainWindow)
         self.mailbox_id: str | None = None  # where it goes out from, if not From's account
         self.resize(820, 700)
@@ -72,6 +73,9 @@ class ComposeWindow(QMainWindow):
         self.act_send = bar.addAction(iconset.load("send"), "Send", self._send)
         self.act_send.setShortcut(QKeySequence("Ctrl+Return"))
         self.act_send.setToolTip("Send (Ctrl+Enter)")
+        self.act_later = bar.addAction(iconset.load("clock"), "Send later…", self._send_later)
+        self.act_later.setToolTip("Have the server send it at a time you choose "
+                                  "(it goes even if WaddleMail is closed)")
         self.act_draft = bar.addAction(iconset.load("save"), "Save draft",
                                        lambda: self.draftRequested.emit(self))
         self.act_draft.setShortcut(QKeySequence.StandardKey.Save)
@@ -285,7 +289,14 @@ class ComposeWindow(QMainWindow):
                     and bool(self.to.text().strip() or self.subject.text().strip())))
 
     # -- send / close ------------------------------------------------------------------------
-    def _send(self):
+    def _send_later(self):
+        from .schedule_dialog import ScheduleDialog
+        dlg = ScheduleDialog(self)
+        if dlg.exec():
+            self._send(dlg.when())
+
+    def _send(self, deliver_at: float | None = None):
+        self.deliver_at = deliver_at or None  # (a toolbar click passes False)
         out = self.outgoing()
         if not out.has_recipients():
             QMessageBox.warning(self, "Send", "Who is this for? Add someone in To, Cc or Bcc.")
