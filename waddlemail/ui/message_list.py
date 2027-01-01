@@ -297,6 +297,13 @@ class MessageModel(QAbstractItemModel):
         self.outgoing = False
         self.colors: dict[str, str] = {}  # category name -> colour (the owner keeps it current)
         self.sort_column, self.sort_order = 0, Qt.SortOrder.DescendingOrder
+        self.scheduled: dict[str, float] = {}  # message id -> send time (Send later)
+        self.follow_ups: dict[str, str] = {}   # message id -> when it reminds you
+        self._build_icons()
+        self._bold = QFont()
+        self._bold.setBold(True)
+
+    def _build_icons(self) -> None:
         pal = QApplication.palette()
         self._accent = pal.color(QPalette.ColorRole.Highlight)
         self._dim = pal.color(QPalette.ColorRole.PlaceholderText)
@@ -315,10 +322,12 @@ class MessageModel(QAbstractItemModel):
             "scheduled": iconset.load_colored("clock", self._accent.name()),
             "follow_up": iconset.load_colored("bell", self._accent.name()),
         }
-        self.scheduled: dict[str, float] = {}  # message id -> send time (Send later)
-        self.follow_ups: dict[str, str] = {}   # message id -> when it reminds you
-        self._bold = QFont()
-        self._bold.setBold(True)
+
+    def refresh_palette(self) -> None:
+        """The theme changed: the dots and icons that were drawn in its colours, again."""
+        self._build_icons()
+        if self.root.children:
+            self.layoutChanged.emit()
 
     def set_colors(self, colors: dict[str, str]) -> None:
         """The category colours (kept in place: the delegate holds this same dict)."""

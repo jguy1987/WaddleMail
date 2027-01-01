@@ -3782,11 +3782,18 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Preferences saved", 3000)
             self.sync_current()  # a longer sync period fetches the extra mail now
 
+    def _retheme(self):
+        """The theme changed while running: what was drawn in the old colours, again."""
+        iconset.load_colored.cache_clear()
+        self.msg_list.model_.refresh_palette()
+        self.msg_list.viewport().update()
+        self._populate_folders()
+        self.tray._redraw()
+
     def _apply_settings(self):
         s = self.settings
         if theme.apply(s.get("view/theme")):
-            self.statusBar().showMessage(
-                "Restart WaddleMail to recolour the icons for the new theme", 8000)
+            self._retheme()
         self.mailboxes.configure(s.download_days() or 36500,
                                  s.get("cache/max_mb") * 1024 * 1024)
         self.timer.setInterval(s.get("sync/interval_min") * 60_000)

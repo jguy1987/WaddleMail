@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -400,6 +400,7 @@ def checks():
     follow_up_checks()
     undo_checks()
     attachment_reminder_checks()
+    theme_switch_checks()
     tasks_checks()
     account_checks()
     organize_checks()
@@ -2464,6 +2465,31 @@ def attachment_reminder_checks():
     wait(800)
     check(win not in compose_windows() and any(m["subject"] == "Report" for m in out.sent),
           "...'Send anyway' sends it")
+
+
+def theme_switch_checks():
+    """Switching the theme while running recolours what is on screen, icons included."""
+    from PySide6.QtCore import QSize
+    from waddlemail.ui import theme
+
+    def icon_lightness():
+        img = w.act_reply.icon().pixmap(QSize(32, 32)).toImage()
+        best = max((img.pixelColor(x, y) for x in range(32) for y in range(32)),
+                   key=lambda c: c.alpha())
+        return best.lightness()
+
+    start = w.settings.get("view/theme")
+    w.settings.set("view/theme", "light")
+    w._apply_settings()
+    light_accent, light_icon = w.msg_list.model_._accent.name(), icon_lightness()
+    w.settings.set("view/theme", "dark")
+    w._apply_settings()
+    check(icon_lightness() > light_icon + 60, "switching to dark: toolbar icons turn light")
+    check(w.msg_list.model_._accent.name() != light_accent
+          and QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 60,
+          "...and the list's dots and the palette follow")
+    w.settings.set("view/theme", start)
+    w._apply_settings()
 
 
 def _ink(img, x0: int, x1: int) -> int:

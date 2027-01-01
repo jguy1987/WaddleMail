@@ -2,15 +2,16 @@
 
 The SVGs draw with `currentColor`, which Qt does not resolve, so each icon is tinted to the
 current palette's text colour (dimmed when disabled, highlighted-text colour when selected). That keeps them readable in
-light and dark themes. Icons are tinted when loaded, so a theme switch needs an app restart.
+light and dark themes. The tint is chosen when an icon is painted (see _ThemedEngine), so a theme
+switch recolours the icons already on screen.
 """
 from __future__ import annotations
 
 from functools import cache
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtCore import QByteArray, QPoint, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPalette, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication
 
@@ -33,23 +34,54 @@ def _pixmap(svg: str, color: QColor, size: int) -> QPixmap:
     return pm
 
 
-@cache  # tinted once per run; the folder pane asks for the same few icons on every refresh
+@cache  # one renderer per icon and colour
+def _renderer(svg: str, color: str) -> QSvgRenderer:
+    return QSvgRenderer(QByteArray(tinted_svg(svg, color).encode("utf-8")))
+
+
+class _ThemedEngine(QIconEngine):
+    """An icon that takes its colour from the palette at the moment it is painted: text colour
+    normally, dimmed when disabled, the highlighted-text colour when selected."""
+
+    def __init__(self, svg: str) -> None:
+        super().__init__()
+        self.svg = svg
+
+    def clone(self):
+        return _ThemedEngine(self.svg)
+
+    @staticmethod
+    def _color(mode) -> QColor:
+        pal = QApplication.palette()
+        Group, Role = QPalette.ColorGroup, QPalette.ColorRole
+        if mode == QIcon.Mode.Disabled:
+            return pal.color(Group.Disabled, Role.WindowText)
+        if mode == QIcon.Mode.Selected:
+            return pal.color(Group.Active, Role.HighlightedText)
+        return pal.color(Group.Active, Role.WindowText)
+
+    def paint(self, painter, rect, mode, state):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        _renderer(self.svg, self._color(mode).name()).render(painter, QRectF(rect))
+        painter.restore()
+
+    def pixmap(self, size, mode, state):
+        pm = QPixmap(size)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        self.paint(painter, QRect(QPoint(0, 0), size), mode, state)
+        painter.end()
+        return pm
+
+
+@cache  # the folder pane asks for the same few icons on every refresh
 def load(name: str) -> QIcon:
     """Return the named icon, or an empty QIcon (button shows text only) if it is missing."""
     path = ICON_DIR / f"{name}.svg"
     if not name or not path.exists():
         return QIcon()
-    svg = path.read_text(encoding="utf-8")
-    pal = QApplication.palette()
-    normal = pal.color(QPalette.ColorGroup.Active, QPalette.ColorRole.WindowText)
-    dimmed = pal.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText)
-    selected = pal.color(QPalette.ColorGroup.Active, QPalette.ColorRole.HighlightedText)
-    icon = QIcon()
-    for size in _SIZES:
-        icon.addPixmap(_pixmap(svg, normal, size), QIcon.Mode.Normal)
-        icon.addPixmap(_pixmap(svg, dimmed, size), QIcon.Mode.Disabled)
-        icon.addPixmap(_pixmap(svg, selected, size), QIcon.Mode.Selected)
-    return icon
+    return QIcon(_ThemedEngine(path.read_text(encoding="utf-8")))
 
 
 @cache
