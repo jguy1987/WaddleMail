@@ -181,7 +181,8 @@ class ComposeWindow(QMainWindow):
         edit = self.editor.edit
         sig = self._auto_signature()
         cursor = edit.textCursor()
-        if sig:  # a line to write on, then the signature
+        if sig:  # a line to write on, a blank one, then the signature
+            cursor.insertBlock()
             cursor.insertBlock()
             cursor.insertHtml(self.editor.adapt(sig))
         if self.original is not None and original_body is not None:
@@ -228,6 +229,7 @@ class ComposeWindow(QMainWindow):
         else:
             cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertBlock()
+        cursor.insertBlock()  # (a blank line before it, as when a message is started)
         if self.editor.is_plain():
             cursor.insertText(body_text("html", html_sig))
         else:

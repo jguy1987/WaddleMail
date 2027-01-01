@@ -56,6 +56,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 - In the dark theme the message editor is dark too, and still sends as it did: black text on the recipient's background (your default colour); black text and white backgrounds in quoted replies, signatures and pasted text are handled the same way
 - The dark theme has a deep navy to indigo to black-purple gradient, with blue-violet glass panels and accents
 - Spell checking in the message window: misspelled words are underlined as you type, right-click for corrections, Add to dictionary or Ignore; Preferences > Compose picks the dictionary (uses the system's Hunspell dictionaries through pyenchant)
+- One more blank line between where you start writing and the signature
 - Fixed: a message taken out of the Outbox to edit was lost if its window was closed; it now asks, and can put it back
 - A log file (waddlemail.log in the data folder), and a scheduled message reports where the server put it
 
