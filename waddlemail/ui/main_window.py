@@ -2645,6 +2645,7 @@ class MainWindow(QMainWindow):
                             {"html": s.get("compose/html"), "font": s.get("compose/font"),
                              "size": s.get("compose/size"), "color": s.get("compose/color"),
                              "spell": s.get("compose/spell"),
+                             "attach_check": s.get("compose/attach_check"),
                              "spell_lang": s.get("compose/spell_lang")},
                             self.store.signature, parent=self, **kwargs)
         win.sendRequested.connect(self.send_message)

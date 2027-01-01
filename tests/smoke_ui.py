@@ -399,6 +399,7 @@ def checks():
     delay_checks()
     follow_up_checks()
     undo_checks()
+    attachment_reminder_checks()
     tasks_checks()
     account_checks()
     organize_checks()
@@ -2427,6 +2428,42 @@ def undo_checks():
     check({st.message_row(i)["folder_id"] for i in two} == {trash}, "a move of two messages...")
     w.undo_last()
     check({st.message_row(i)["folder_id"] for i in two} == {before}, "...is undone together")
+
+
+def attachment_reminder_checks():
+    """Mentioning an attachment without attaching anything asks before sending."""
+    from PySide6.QtWidgets import QMessageBox as MB
+
+    def press(label):
+        def go():
+            for box in QApplication.topLevelWidgets():
+                if isinstance(box, MB) and box.isVisible():
+                    for b in box.buttons():
+                        if b.text().rstrip("…") == label.rstrip("…"):
+                            b.click()
+                            return
+        QTimer.singleShot(300, go)
+
+    out = FakeOutbox()
+    out.install()
+    w.settings.set("send/delay_sec", 0)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Report")
+    win.editor.edit.textCursor().insertText("Please see the attached report.")
+    press("Attach a file…")
+    shown = []
+    win.attachments.choose_files = lambda: shown.append(1)
+    win.act_send.trigger()
+    wait(500)
+    check(win in compose_windows() and not out.sent and shown,
+          "it mentions an attachment, none attached: asks, and 'Attach a file' keeps the window")
+    press("Send anyway")
+    win.act_send.trigger()
+    wait(800)
+    check(win not in compose_windows() and any(m["subject"] == "Report" for m in out.sent),
+          "...'Send anyway' sends it")
 
 
 def _ink(img, x0: int, x1: int) -> int:

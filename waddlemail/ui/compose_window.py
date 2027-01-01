@@ -22,8 +22,8 @@ from PySide6.QtWidgets import (
 
 from ..attachments import human_size
 from ..compose import (
-    FORWARD, NEW, Outgoing, format_sent, quote_html, quote_text, reply_recipients,
-    reply_subject,
+    FORWARD, NEW, Outgoing, format_sent, mentions_attachment, quote_html, quote_text,
+    reply_recipients, reply_subject,
 )
 from ..contacts import format_address
 from ..inline import extract_inline
@@ -157,6 +157,7 @@ class ComposeWindow(QMainWindow):
         self.editor.set_default_font(defaults.get("font", "Calibri"),
                                      int(defaults.get("size", 11)),
                                      defaults.get("color", "#000000"))
+        self.defaults_attach_check = defaults.get("attach_check", True)
         self._quote_at: QTextCursor | None = None  # follows the start of the quoted text
         self._fill_body(original_body, defaults.get("html", True))
         if not defaults.get("html", True):
@@ -243,7 +244,12 @@ class ComposeWindow(QMainWindow):
                 self.act_plain.setChecked(False)
                 self.act_plain.blockSignals(False)
                 return
+        at = self._quote_at.position() if self._quote_at is not None else None
         self.editor.set_plain(plain)
+        if at is not None:  # (rebuilding the text moved the marker to the end: same place again)
+            doc = self.editor.edit.document()
+            self._quote_at.setPosition(min(at, max(doc.characterCount() - 1, 0)))
+            self.editor.respell()
 
     # -- fields ------------------------------------------------------------------------------
     def _show_row(self, label, field, on: bool):
@@ -314,6 +320,8 @@ class ComposeWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes:
             self.subject.setFocus()
             return
+        if self._forgot_attachment(out):
+            return
         total = self.attachments.total_size() + sum(len(i.data) for i in out.inline)
         if total > LARGE_MESSAGE and QMessageBox.question(
                 self, "Send", f"Attachments and pictures add up to {human_size(total)}. Most "
@@ -321,6 +329,25 @@ class ComposeWindow(QMainWindow):
                 "Send anyway?") != QMessageBox.StandardButton.Yes:
             return
         self.sendRequested.emit(self)
+
+    def _forgot_attachment(self, out) -> bool:
+        """Ask when the text mentions an attachment and nothing is attached (True: don't send).
+        Only what you wrote is read: not the quoted original of a reply or forward."""
+        if not self.defaults_attach_check or self.attachments.items():
+            return False
+        text = self.editor.edit.toPlainText()
+        if self._quote_at is not None:
+            text = text[:self._quote_at.position()]
+        if not mentions_attachment(text) or self.kind == FORWARD:
+            return False
+        box = QMessageBox(QMessageBox.Icon.Question, "Send", "You mention an attachment, but "
+                          "nothing is attached. Send it anyway?", parent=self)
+        box.addButton("Send anyway", QMessageBox.ButtonRole.AcceptRole)
+        attach = box.addButton("Attach a file…", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is attach:
+            self.attachments.choose_files()
+        return box.clickedButton() is attach
 
     def _attachment_change(self):
         self._attachments_changed = True

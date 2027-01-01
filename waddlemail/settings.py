@@ -28,6 +28,7 @@ DEFAULTS = {
     "view/splash": True,           # splash screen while starting
     "reminders/enabled": True,     # event reminders (window + notification)
     "compose/html": True,          # write new mail in HTML (else plain text)
+    "compose/attach_check": True,  # ask before sending mail that mentions an attachment but has none
     "compose/spell": True,         # underline misspelled words while writing
     "compose/spell_lang": "",      # its dictionary, e.g. en_GB; empty = the system's language
     "compose/font": "Calibri",     # default font for new mail...

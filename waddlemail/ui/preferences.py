@@ -171,6 +171,9 @@ class PreferencesDialog(QDialog):
         fmt.addWidget(self.text_format)
         fmt.addStretch()
         f.addRow("Write new mail in:", fmt)
+        self.attach_check = QCheckBox("Warn me when I mention an attachment but attach nothing")
+        self.attach_check.setChecked(settings.get("compose/attach_check"))
+        f.addRow(self.attach_check)
         self.spell = QCheckBox("Check spelling as I write")
         self.spell.setChecked(settings.get("compose/spell") and spellcheck.available())
         self.spell_lang = QComboBox()
@@ -300,6 +303,7 @@ class PreferencesDialog(QDialog):
     def _save(self) -> None:
         s = self.s
         s.set("compose/html", self.html_format.isChecked())
+        s.set("compose/attach_check", self.attach_check.isChecked())
         if self.spell.isEnabled():  # (else it was never on offer: keep what was chosen)
             s.set("compose/spell", self.spell.isChecked())
             s.set("compose/spell_lang", self.spell_lang.currentData())
