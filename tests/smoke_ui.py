@@ -1824,10 +1824,12 @@ def outbox_checks():
     win = compose_windows()[-1]
     win.subject.setText("While offline")
     win.editor.edit.textCursor().insertText("Sent from the train. ")
+    shown: list[str] = []  # (a background sync may replace the message at once: watch them all)
+    w.statusBar().messageChanged.connect(shown.append)
     win.act_send.trigger()
     wait(500)
     check(win not in compose_windows() and len(st.outbox_items()) == 1
-          and "Outbox" in w.statusBar().currentMessage(),
+          and any("Outbox" in m for m in shown),
           "offline: the message waits in the Outbox and the window closes")
     w.folder_tree.select_folder("out")
     wait(300)

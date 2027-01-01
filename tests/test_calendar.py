@@ -198,8 +198,11 @@ def test_due_reminders(tmp_path):
     assert [r["id"] for r in due_reminders(rows, now, {("soon", soon["start"]):
                                                        (True, None)})] == ["running"]
     st = Store(tmp_path / "m.db")
-    st.set_reminder_state("soon", soon["start"], snoozed_until=later)
-    assert st.reminder_states() == {("soon", soon["start"]): (False, later)}
+    # (the store forgets states of events over 30 days old, counted from the real today: so
+    # this part uses an event that is today, not the fixed date above)
+    today = utc_iso(dt.datetime.now().astimezone())
+    st.set_reminder_state("soon", today, snoozed_until=later)
+    assert st.reminder_states() == {("soon", today): (False, later)}
 
 
 def test_series_and_reminder_requests():
