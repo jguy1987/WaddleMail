@@ -398,6 +398,7 @@ def checks():
     outbox_checks()
     delay_checks()
     follow_up_checks()
+    undo_checks()
     tasks_checks()
     account_checks()
     organize_checks()
@@ -2402,6 +2403,30 @@ def follow_up_checks():
     w.dismiss_reminders([("msg:m1", "2000-01-01T00:00:00Z")])
     check("m1" not in st.follow_up_map(), "Dismiss clears it")
     w.reminder_window.hide()
+
+
+def undo_checks():
+    """Moves and deletes can be taken back."""
+    w.folder_tree.select_folder("in")
+    wait(300)
+    trash = st.well_known_folder("a", "deleteditems")
+    mine = [r["id"] for r in st.list_messages("in")][:3]
+    check(len(mine) == 3, "(three messages in the Inbox to work with)")
+    one, two = mine[0], mine[1:]
+    before = st.message_row(one)["folder_id"]
+    w.delete_messages([one])
+    wait(200)
+    check(st.message_row(one)["folder_id"] == trash and w._undo_bar.isVisible()
+          and "Deleted" in w._undo_label.text(), "delete: offers Undo")
+    w.undo_last()
+    wait(200)
+    check(st.message_row(one)["folder_id"] == before and not w._undo_bar.isVisible(),
+          "...Undo puts the message back where it was")
+    w.move_messages(two, trash)
+    wait(200)
+    check({st.message_row(i)["folder_id"] for i in two} == {trash}, "a move of two messages...")
+    w.undo_last()
+    check({st.message_row(i)["folder_id"] for i in two} == {before}, "...is undone together")
 
 
 def _ink(img, x0: int, x1: int) -> int:

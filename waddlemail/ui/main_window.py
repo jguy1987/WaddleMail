@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import (
     QObject, QRunnable, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSplitter,
@@ -174,6 +174,22 @@ class MainWindow(QMainWindow):
         hold_lay.addWidget(undo)
         self.statusBar().addPermanentWidget(self._hold_bar)
         self._hold_bar.hide()
+        # "Moved 3 messages to Archive  [Undo]": for a moment after a move or a delete.
+        self._undo_fn = None
+        self._undo_bar = QWidget()
+        undo_lay = QHBoxLayout(self._undo_bar)
+        undo_lay.setContentsMargins(0, 0, 0, 0)
+        self._undo_label = QLabel()
+        undo_button = QPushButton("Undo")
+        undo_button.clicked.connect(self.undo_last)
+        undo_lay.addWidget(self._undo_label)
+        undo_lay.addWidget(undo_button)
+        self.statusBar().addPermanentWidget(self._undo_bar)
+        self._undo_bar.hide()
+        self._undo_timer = QTimer(self)
+        self._undo_timer.setSingleShot(True)
+        self._undo_timer.setInterval(15_000)
+        self._undo_timer.timeout.connect(self._forget_undo)
         self._hold_tick = QTimer(self)
         self._hold_tick.setInterval(500)
         self._hold_tick.timeout.connect(self._tick_hold)
@@ -1677,6 +1693,7 @@ class MainWindow(QMainWindow):
                           parent or self, "Copy to folder", f"Couldn't copy {what}.\n\n{msg}"))
             return
         follow = self.msg_list.neighbor_after(set(ids))  # Outlook moves on to the next one
+        origins = {r["id"]: r["folder_id"] for r in rows}
         moved = self.store.move_messages(box.id, ids, dest)
         if not moved:
             return
@@ -1687,7 +1704,45 @@ class MainWindow(QMainWindow):
                 self.msg_list.select_id(follow)
         self._counts_changed()
         self._send_timer.start()
-        self.statusBar().showMessage(status or f"Moved {what} to {name}", 4000)
+        text = status or f"Moved {what} to {name}"
+        self.statusBar().showMessage(text, 4000)
+        undo_ids = {i: origins[i] for i in moved}
+        self._offer_undo(text, lambda: self._undo_move(box, undo_ids))
+
+    # -- undo ----------------------------------------------------------------
+    def _offer_undo(self, text: str, fn) -> None:
+        """Say what was done and offer to take it back for a little while (Ctrl+Z in the
+        message list too)."""
+        self._undo_fn = fn
+        self._undo_label.setText(text)
+        self._undo_bar.show()
+        self._undo_timer.start()
+
+    def _forget_undo(self) -> None:
+        self._undo_fn = None
+        self._undo_bar.hide()
+
+    def undo_last(self) -> None:
+        fn = self._undo_fn
+        self._forget_undo()
+        if fn is not None:
+            fn()
+
+    def _undo_move(self, box, origins: dict[str, str]) -> None:
+        """Put moved (or deleted) messages back in the folders they came from."""
+        by_folder: dict[str, list[str]] = {}
+        for mid, folder in origins.items():
+            by_folder.setdefault(folder, []).append(mid)
+        back = []
+        for folder, mids in by_folder.items():
+            back += self.store.move_messages(box.id, mids, folder)
+        self._refresh_messages()
+        self._counts_changed()
+        self._send_timer.start()
+        if back:
+            self.msg_list.select_id(back[0])
+        self.statusBar().showMessage(
+            f"Put {len(back)} message{'s' if len(back) != 1 else ''} back", 4000)
 
     # -- deleting ------------------------------------------------------------
     def _in_trash(self, folder_id: str) -> bool:
@@ -2345,6 +2400,9 @@ class MainWindow(QMainWindow):
             "Create &task from message…", lambda: self.task_from_message(),
             icon="square-check-big")
         self.act_task.setToolTip("A task to follow this message up, linked to it")
+        undo_key = QShortcut(QKeySequence("Ctrl+Z"), self.msg_list)  # (the list only)
+        undo_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        undo_key.activated.connect(self.undo_last)
         self.act_remind = self._list_action(
             "&Remind me…", lambda: self.remind_me(), "Ctrl+Alt+R", icon="bell")
         self.act_remind.setToolTip("Bring this message back up at a time you choose")
