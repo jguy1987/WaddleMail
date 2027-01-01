@@ -9,7 +9,7 @@ task reminds once (when its reminder goes off); besides that there's one summary
 tasks overdue and due today.
 
 Reminder keys: (event id, start) for an event's occurrence; ("task:" + task id, reminder time)
-for a task.
+for a task; ("msg:" + message id, due) for a message you asked to be reminded about.
 """
 from __future__ import annotations
 
@@ -36,7 +36,13 @@ def is_task(row) -> bool:
     return "list_id" in row.keys()  # noqa: SIM118 (a sqlite3.Row's `in` looks at values)
 
 
+def is_follow_up(row) -> bool:
+    return "follow_due" in row.keys()  # noqa: SIM118
+
+
 def reminder_key(row) -> tuple[str, str]:
+    if is_follow_up(row):  # "Remind me about this message"
+        return (f"msg:{row['id']}", row["follow_due"])
     return (f"task:{row['id']}", row["reminder"]) if is_task(row) else (row["id"], row["start"])
 
 
@@ -119,7 +125,12 @@ class ReminderWindow(QDialog):
         self.list.clear()
         for r in rows:
             key = reminder_key(r)
-            if is_task(r):
+            if is_follow_up(r):
+                item = QTreeWidgetItem([f"Follow up: {r['subject'] or '(no subject)'}",
+                                        r["sender"] or ""])
+                item.setToolTip(0, "A message you asked to be reminded about")
+                item.setIcon(0, iconset.load("bell"))
+            elif is_task(r):
                 item = QTreeWidgetItem([r["title"] or "(no subject)", _task_due(r, now)])
                 item.setToolTip(0, (r["body"] or "")[:300])
                 item.setIcon(0, iconset.load("square-check-big"))
@@ -153,7 +164,8 @@ class ReminderWindow(QDialog):
 
     def _selection(self):
         row = self._selected_row()
-        self.join.setEnabled(bool(row and not is_task(row) and row["online_url"]))
+        self.join.setEnabled(bool(row and not is_task(row) and not is_follow_up(row)
+                                  and row["online_url"]))
         self.open_b.setEnabled(row is not None)
         self.dismiss.setEnabled(bool(self.selected_keys()))
         self.snooze.setEnabled(bool(self.selected_keys()))
@@ -165,7 +177,7 @@ class ReminderWindow(QDialog):
 
     def _join(self):
         row = self._selected_row()
-        if row and not is_task(row) and row["online_url"]:
+        if row and not is_task(row) and not is_follow_up(row) and row["online_url"]:
             self.joinRequested.emit(row["online_url"])
 
 
@@ -195,7 +207,9 @@ class ReminderService(QObject):
         rows = self.store.events_with_reminders(
             *period(today - dt.timedelta(days=1), today + dt.timedelta(days=self.WINDOW_DAYS)))
         return (due_reminders(rows, now, self.store.reminder_states())
-                + due_tasks(self.store.tasks_with_reminders(), now))
+                + due_tasks(self.store.tasks_with_reminders(), now)
+                + list(self.store.follow_ups_due(
+                    now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))))
 
     def check(self, now: dt.datetime | None = None):
         now = now or dt.datetime.now().astimezone()
@@ -212,6 +226,10 @@ class ReminderService(QObject):
         fresh = [r for r in due if reminder_key(r) not in self._notified]
         for r in fresh:
             self._notified.add(reminder_key(r))
+            if is_follow_up(r):
+                self.notifier.notify(f"Follow up: {r['subject'] or '(no subject)'}",
+                                     r["sender"] or "", f"event|msg:{r['id']}", kind="reminder")
+                continue
             if is_task(r):
                 self.notifier.notify(r["title"] or "(no subject)", _task_due(r, now),
                                      f"event|task:{r['id']}", kind="reminder")

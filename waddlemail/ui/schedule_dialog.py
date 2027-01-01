@@ -1,4 +1,4 @@
-"""Send later: pick the time the server should deliver a message."""
+"""Pick a time: for Send later (the server delivers a message then) and for "Remind me"."""
 from __future__ import annotations
 
 import datetime as dt
@@ -23,11 +23,12 @@ def presets(now: dt.datetime) -> list[tuple[str, dt.datetime]]:
 
 
 class ScheduleDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, title="Send later", note="The server sends it at this time, "
+                 "even if WaddleMail is closed.", button="Schedule"):
         super().__init__(parent)
-        self.setWindowTitle("Send later")
+        self.setWindowTitle(title)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("The server sends it at this time, even if WaddleMail is closed."))
+        lay.addWidget(QLabel(note))
         grid = QGridLayout()
         for n, (label, when) in enumerate(presets(dt.datetime.now())):
             b = QPushButton(label)
@@ -44,7 +45,7 @@ class ScheduleDialog(QDialog):
         lay.addWidget(self.problem)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                    | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Schedule")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(button)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)

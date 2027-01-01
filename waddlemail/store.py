@@ -129,6 +129,14 @@ CREATE TABLE IF NOT EXISTS scheduled(
     message_id TEXT PRIMARY KEY,
     due REAL NOT NULL               -- epoch seconds
 );
+-- "Remind me about this message" (follow-ups): when to bring it back up. The subject and sender
+-- are copied, so the reminder still reads right if the message moves or is deleted.
+CREATE TABLE IF NOT EXISTS follow_ups(
+    message_id TEXT PRIMARY KEY,
+    due TEXT NOT NULL,              -- ISO UTC
+    subject TEXT,
+    sender TEXT
+);
 -- Pictures a cached body shows with cid: links (its inline attachments), by content id
 -- (cid_key). They count toward the body's size in the cache, and leave with it.
 CREATE TABLE IF NOT EXISTS inline_images(
@@ -1544,6 +1552,26 @@ class Store:
         """Server-held messages still waiting for their send time: id -> when."""
         return dict(self.conn.execute("SELECT message_id, due FROM scheduled WHERE due > ?",
                                       (time.time(),)).fetchall())
+
+    # -- follow-up reminders -------------------------------------------------
+    def follow_up_set(self, message_id: str, due: str, subject: str, sender: str) -> None:
+        with self.conn as c:
+            c.execute("INSERT OR REPLACE INTO follow_ups(message_id, due, subject, sender)"
+                      " VALUES(?,?,?,?)", (message_id, due, subject, sender))
+
+    def follow_up_remove(self, message_id: str) -> None:
+        with self.conn as c:
+            c.execute("DELETE FROM follow_ups WHERE message_id=?", (message_id,))
+
+    def follow_up_map(self) -> dict[str, str]:
+        """Message id -> when it will remind you."""
+        return dict(self.conn.execute("SELECT message_id, due FROM follow_ups").fetchall())
+
+    def follow_ups_due(self, now_iso: str) -> list[sqlite3.Row]:
+        """Reminders that have gone off, as reminder rows (id, subject, sender, follow_due)."""
+        return self.conn.execute(
+            "SELECT message_id AS id, subject, sender, due AS follow_due FROM follow_ups"
+            " WHERE due <= ? ORDER BY due", (now_iso,)).fetchall()
 
     def outbox_counts(self) -> dict[str, int]:
         """Waiting messages per mailbox."""

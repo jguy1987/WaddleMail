@@ -313,8 +313,10 @@ class MessageModel(QAbstractItemModel):
             ("meeting", False): iconset.load_colored("calendar", self._dim.name()),
             ("meeting", True): iconset.load_colored("calendar", self._accent.name(), "3"),
             "scheduled": iconset.load_colored("clock", self._accent.name()),
+            "follow_up": iconset.load_colored("bell", self._accent.name()),
         }
         self.scheduled: dict[str, float] = {}  # message id -> send time (Send later)
+        self.follow_ups: dict[str, str] = {}   # message id -> when it reminds you
         self._bold = QFont()
         self._bold.setBold(True)
 
@@ -570,6 +572,8 @@ class MessageModel(QAbstractItemModel):
         if key == "status":
             if r["id"] in self.scheduled:
                 return self._icons["scheduled"]
+            if r["id"] in self.follow_ups and not r["last_verb"]:
+                return self._icons["follow_up"]
             return self._icons.get(r["last_verb"])
         if key == "attach" and r["has_attachments"]:
             return self._icons["attach"]

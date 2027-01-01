@@ -859,6 +859,7 @@ class MainWindow(QMainWindow):
             if due and due > time.time():
                 held[f"outbox:{item['id']}"] = due
         self.msg_list.model_.scheduled = held
+        self.msg_list.model_.follow_ups = self.store.follow_up_map()
         self.msg_list.folder_id = self._current_folder  # for dragging messages out
         self.msg_list.set_messages(rows, bool(folder) and folder["well_known"] in OUTGOING
                                    and folders is None)
@@ -2344,6 +2345,11 @@ class MainWindow(QMainWindow):
             "Create &task from message…", lambda: self.task_from_message(),
             icon="square-check-big")
         self.act_task.setToolTip("A task to follow this message up, linked to it")
+        self.act_remind = self._list_action(
+            "&Remind me…", lambda: self.remind_me(), "Ctrl+Alt+R", icon="bell")
+        self.act_remind.setToolTip("Bring this message back up at a time you choose")
+        self.act_unremind = self._list_action(
+            "Clear re&minder", lambda: self.clear_reminder(), icon="x")
         self.msg_list.addAction(self._separator())
         self.act_delete = self._list_action(
             "&Delete", lambda: self.delete_messages(sel()), QKeySequence.StandardKey.Delete,
@@ -2355,7 +2361,8 @@ class MainWindow(QMainWindow):
         self._message_actions = [self.act_open, self.act_mark_read, self.act_mark_unread,
                                  self.act_toggle_read, self.act_toggle_flag,
                                  self.act_flag_complete, self.act_move, self.act_copy_to,
-                                 self.act_task, self.act_delete, self.act_delete_forever]
+                                 self.act_task, self.act_remind, self.act_unremind,
+                                 self.act_delete, self.act_delete_forever]
 
         self.act_threads = QAction("Group by &conversation", self)
         self.act_threads.setCheckable(True)
@@ -2550,6 +2557,8 @@ class MainWindow(QMainWindow):
         msg_menu.addAction(self.act_copy_to)
         msg_menu.addSeparator()
         msg_menu.addAction(self.act_task)
+        msg_menu.addAction(self.act_remind)
+        msg_menu.addAction(self.act_unremind)
         msg_menu.addSeparator()
         msg_menu.addAction(self.act_delete)
         msg_menu.addAction(self.act_delete_forever)
@@ -3481,8 +3490,48 @@ class MainWindow(QMainWindow):
         self.calendar_page.select_event(event_id)
         self.edit_event(event_id)
 
+    def remind_me(self, ids: list[str] | None = None):
+        """Message > Remind me…: bring the selected message(s) back up at a time you pick."""
+        ids = ids or self.msg_list.selected_ids()
+        rows = [r for r in map(self.store.message_row, ids) if r is not None]
+        if not rows:
+            return
+        from .schedule_dialog import ScheduleDialog
+        dlg = ScheduleDialog(self, "Remind me", "WaddleMail reminds you about "
+                             + (f"\"{rows[0]['subject'] or '(no subject)'}\"" if len(rows) == 1
+                                else f"these {len(rows)} messages") + " at this time.", "Remind me")
+        if not dlg.exec():
+            return
+        due = dt.datetime.fromtimestamp(dlg.when(), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for r in rows:
+            self.store.follow_up_set(r["id"], due, r["subject"] or "",
+                                     r["sender_name"] or r["sender_addr"] or "")
+        self.reminders.check()
+        self._refresh_messages()
+        self.statusBar().showMessage(
+            f"You'll be reminded at {dt.datetime.fromtimestamp(dlg.when()):%a %b %d, %H:%M}", 5000)
+
+    def clear_reminder(self, ids: list[str] | None = None):
+        for mid in ids or self.msg_list.selected_ids():
+            self.store.follow_up_remove(mid)
+        self.reminders.check()
+        self._refresh_messages()
+
+    def _open_message_reminder(self, message_id: str):
+        row = self.store.message_row(message_id)
+        if row is None or not row["folder_id"]:
+            self.statusBar().showMessage("That message is no longer here", 5000)
+            return
+        self.tray.show_window()
+        self.show_page("mail")
+        self.folder_tree.select_folder(row["folder_id"])
+        self.msg_list.select_id(message_id)
+        self.open_message(message_id)
+
     def _open_reminder(self, key: str):
-        if key.startswith("task:"):
+        if key.startswith("msg:"):
+            self._open_message_reminder(key[4:])
+        elif key.startswith("task:"):
             self.tray.show_window()
             self.show_page("tasks")
             self.edit_task(key[5:])
@@ -3490,6 +3539,9 @@ class MainWindow(QMainWindow):
             self._open_event(key)
 
     def dismiss_reminders(self, keys: list):
+        for k, _ in [k for k in keys if k[0].startswith("msg:")]:
+            self.store.follow_up_remove(k[4:])
+        keys = [k for k in keys if not k[0].startswith("msg:")]
         tasks = [k[5:] for k, _ in keys if k.startswith("task:")]
         keys = [k for k in keys if not k[0].startswith("task:")]
         for event_id, start in keys:
@@ -3502,6 +3554,12 @@ class MainWindow(QMainWindow):
     def snooze_reminders(self, keys: list, minutes: int):
         until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=minutes)).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
+        for k, _ in [k for k in keys if k[0].startswith("msg:")]:
+            row = self.store.follow_ups_due("9999")  # (every one: to find this one's text)
+            mine = next((r for r in row if r["id"] == k[4:]), None)
+            if mine is not None:
+                self.store.follow_up_set(k[4:], until, mine["subject"], mine["sender"])
+        keys = [k for k in keys if not k[0].startswith("msg:")]
         tasks = [k[5:] for k, _ in keys if k.startswith("task:")]
         keys = [k for k in keys if not k[0].startswith("task:")]
         for event_id, start in keys:

@@ -397,6 +397,7 @@ def checks():
     picture_checks()
     outbox_checks()
     delay_checks()
+    follow_up_checks()
     tasks_checks()
     account_checks()
     organize_checks()
@@ -2372,6 +2373,35 @@ def delay_checks():
           "a message the server holds for later shows its send time in the list")
     model.scheduled = {}
     check(model.text(row, "subject") == "Quarterly", "...and a normal one doesn't")
+
+
+def follow_up_checks():
+    """Remind me about a message: it comes back in the reminders, and Dismiss / Snooze work."""
+    import datetime as _dt
+    from waddlemail.ui import schedule_dialog
+    from waddlemail.ui.reminders import reminder_key
+    later = _dt.datetime.now() + _dt.timedelta(days=1)
+    real_exec, real_when = schedule_dialog.ScheduleDialog.exec, schedule_dialog.ScheduleDialog.when
+    schedule_dialog.ScheduleDialog.exec = lambda self: 1
+    schedule_dialog.ScheduleDialog.when = lambda self: later.timestamp()
+    w.remind_me(["m1"])
+    schedule_dialog.ScheduleDialog.exec, schedule_dialog.ScheduleDialog.when = real_exec, real_when
+    check(set(st.follow_up_map()) == {"m1"} and not w.reminders.due(),
+          "Remind me: remembered, and quiet until its time")
+    st.follow_up_set("m1", "2000-01-01T00:00:00Z", "Q4 budget review", "Priya Shah")
+    due = w.reminders.due()
+    check([reminder_key(r)[0] for r in due] == ["msg:m1"], "...then it comes up in the reminders")
+    w.reminders.check()
+    wait(200)
+    check(w.reminder_window.isVisible()
+          and "Follow up: Q4 budget review" in w.reminder_window.list.topLevelItem(0).text(0),
+          "...as \"Follow up: <subject>\"")
+    w.snooze_reminders([("msg:m1", "2000-01-01T00:00:00Z")], 60)
+    check(not w.reminders.due() and "m1" in st.follow_up_map(), "Snooze pushes it back")
+    st.follow_up_set("m1", "2000-01-01T00:00:00Z", "Q4 budget review", "Priya Shah")
+    w.dismiss_reminders([("msg:m1", "2000-01-01T00:00:00Z")])
+    check("m1" not in st.follow_up_map(), "Dismiss clears it")
+    w.reminder_window.hide()
 
 
 def _ink(img, x0: int, x1: int) -> int:
