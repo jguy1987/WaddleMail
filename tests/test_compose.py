@@ -83,3 +83,11 @@ def test_send_requests():
                                         ("POST", "/me/messages"),
                                         ("POST", "/me/messages/D1/send")]
     assert s.calls[0][2] == {"message": {"subject": "x"}, "saveToSentItems": True}
+
+
+def test_mentions_attachment():
+    from waddlemail.compose import mentions_attachment
+    assert mentions_attachment("Please see the attached report.")
+    assert mentions_attachment("I've enclosed the invoice")
+    assert mentions_attachment("Attachments below")
+    assert not mentions_attachment("Hello, the meeting is at 3. Thanks!")

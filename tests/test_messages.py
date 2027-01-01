@@ -484,3 +484,17 @@ def test_message_types_asks_for_ids_only_and_keeps_the_meeting_ones():
     pages = list(GraphClient(lambda: "t", session=s).message_types("F"))
     assert pages == [{"a": "eventMessageRequest"}, {"c": "eventMessage"}]
     assert s.calls[0] == ("/me/mailFolders/F/messages", {"$select": "id", "$top": 500})
+
+
+def test_follow_up_reminders(tmp_path):
+    st = make_store(tmp_path)
+    st.follow_up_set("m1", "2026-01-01T10:00:00Z", "Budget", "Priya")
+    st.follow_up_set("m2", "2026-01-03T10:00:00Z", "Later", "Bo")
+    assert st.follow_up_map() == {"m1": "2026-01-01T10:00:00Z", "m2": "2026-01-03T10:00:00Z"}
+    [row] = st.follow_ups_due("2026-01-02T00:00:00Z")
+    assert (row["id"], row["subject"], row["sender"], row["follow_due"]) == (
+        "m1", "Budget", "Priya", "2026-01-01T10:00:00Z")
+    st.follow_up_set("m1", "2026-01-05T10:00:00Z", "Budget", "Priya")  # snoozed
+    assert st.follow_ups_due("2026-01-02T00:00:00Z") == []
+    st.follow_up_remove("m2")
+    assert set(st.follow_up_map()) == {"m1"}

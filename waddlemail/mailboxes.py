@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass
 from typing import Callable
 
-from .auth import Authenticator
+from .auth import Authenticator, SignInRequired
 from .bodies import BodyService
 from .calendars import CalendarSync
 from .contacts import ContactSync
@@ -66,8 +66,8 @@ class MailboxManager:
     def _make(self, r) -> Mailbox:
         account_id = r["account_id"]
         graph = GraphClient(lambda: self.auth.get_token(account_id), user=r["address"],
-                            scoped_token=lambda scopes: self.auth.get_token(account_id,
-                                                                            scopes=scopes))
+                            scoped_token=lambda scopes: self.auth.get_token(
+                                account_id, interactive=True, scopes=scopes))
         sync = SyncEngine(self.store, graph, r["id"])
         sync.progress = lambda text: self.progress(text) if self.progress else None
         bodies = BodyService(self.store, graph)
@@ -99,6 +99,18 @@ class MailboxManager:
             box.bodies.max_bytes = max_bytes
 
     # -- changes (these talk to Graph or the browser: run them off the UI thread) -------
+    def sign_in_again(self) -> list[str]:
+        """Sign in again (browser page; off the UI thread) every account whose stored sign-in
+        no longer works. Returns the sign-in addresses that were renewed."""
+        renewed = []
+        for acct in self.auth.accounts():
+            try:
+                self.auth.get_token(acct["home_account_id"])
+            except SignInRequired:
+                self.auth.get_token(acct["home_account_id"], interactive=True)
+                renewed.append(acct.get("username") or "")
+        return renewed
+
     def has_accounts(self) -> bool:
         """Whether there's anything to open (else the first-run wizard asks for an account)."""
         return bool(self.store.mailbox_rows() or self.auth.accounts())

@@ -201,6 +201,7 @@ def test_double_click_in_drafts_edits_and_elsewhere_reads(qapp):
         mailboxes=SimpleNamespace(for_folder=lambda fid: SimpleNamespace(shared=False)),
         edit_draft=opened.append)
     fake._is_draft = lambda row: MainWindow._is_draft(fake, row)
+    fake._box_of = lambda mid: MainWindow._box_of(fake, mid)
     MainWindow.open_message(fake, "d1")
     assert opened == ["d1"]
     # a message elsewhere goes on down the ordinary path (which needs a real window: stop at

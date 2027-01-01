@@ -11,6 +11,9 @@ Claude to help me build one.
 
 - Sign-in with MSAL (public client, system browser + PKCE, no client secret). Tokens are kept in the
   system keyring, or a 0600 file if no keyring is available.
+  When a stored sign-in stops working, the status indicator says "Sign-in needed" and requests
+  fail at once; click it to sign in again in the browser (nothing opens a page by itself, and
+  an unfinished sign-in is given up after 5 minutes).
 - **Adding an account**: the first run opens a welcome wizard that asks for your first account;
   File > Add account… asks the same. Choose the kind (Microsoft 365 / Exchange Online; IMAP /
   SMTP is listed for a later version) and type your address: the browser's sign-in page opens
@@ -113,6 +116,25 @@ Claude to help me build one.
   screenshots) show in the reader even with remote images off: they're fetched once, stored
   beside the cached body (counting toward the cache size) and work offline.
     - While searching, the "Show in message list" period is ignored, so old mail is found.
+    - **Search operators**, typed in the box or set with the **Advanced** button (a form that
+      reads and writes the same text): `from:` `to:` `cc:` `bcc:` `subject:` `body:`
+      `category:`, `after:` `before:` `on:` (a date such as `2026-03-14`, `2026-03`, `2026`,
+      `today`, `yesterday`, or `7d` / `2w` ago), `has:attachment`, `is:unread` / `is:read` /
+      `is:flagged`, `importance:high`. Quote values with spaces (`from:"Alice Smith"`), put a
+      `-` in front to exclude (`-from:newsletter`), and use `me` for yourself (`to:me`,
+      `cc:me`, `from:me`). All terms must match; plain words still match anywhere.
+    - **Where to look**: `in:folder` (the default), `in:mailbox` (every folder of this
+      mailbox) or `in:all` (every mailbox), or "Search in" in the Advanced form. The server is
+      searched the same way (a folder, the whole mailbox, or each mailbox in turn). Results
+      from several folders can be read, flagged, categorized, moved and deleted as usual; a
+      move or delete takes messages from one mailbox at a time.
+    - **Bcc**: Exchange only reports the Bcc list of mail you sent. `bcc:alice` finds your
+      sent mail she was Bcc'd on; `bcc:me` on mail you received means you're in neither To nor
+      Cc, which is what a Bcc looks like (a mailing list you belong to looks the same).
+    - The server understands from/to/cc/bcc/subject/body, dates, attachments and importance;
+      exclusions, categories, read/flagged state and `bcc:me` are checked on the stored copy of
+      each hit. The server matches a quoted phrase as its words, so it may return a few extra
+      hits; header terms (`from:`, `subject:` ...) are always checked locally.
 - **Reading pane** (View > Reading pane): Right, Bottom or Off. On the right the list switches to
   compact two-line rows with a Sort button. The pane shows a header (subject, sender, To/Cc,
   date) above the body. Mail shown there is marked read, immediately or after a delay
@@ -364,7 +386,7 @@ Claude to help me build one.
 
 ## Not yet
 
-Searching all folders at once, emptying Junk
+Emptying Junk
 Email, moving or copying between mailboxes. Conversations only group messages within the current
 folder (your replies in Sent Items are not pulled in, as Outlook does).
 
@@ -445,6 +467,8 @@ waddlemail/resources/      app icon (SVG + PNG sizes), tray icons, launcher temp
 waddlemail/settings.py     Preferences (QSettings) and their defaults
 waddlemail/ui/             main window + menus/toolbar, preferences, new mail/event dialogs, safe rendering
 waddlemail/ui/folder_pane.py  folder tree: mailbox headings, folder order, icons, unread counts
+waddlemail/query.py        the search language: parsing, Graph KQL
+waddlemail/ui/search_form.py  the Advanced search form
 waddlemail/ui/message_list.py  message model/view (columns, sorting, compact rows), quick filter bar
 waddlemail/ui/message_view.py  message header + sandboxed body; the separate message window
 waddlemail/ui/folder_picker.py  "choose a folder" dialog for Move/Copy to folder and Move folder
@@ -494,6 +518,9 @@ waddlemail/ui/iconset.py   loads and tints the bundled Lucide SVGs (icons/)
   refuses it, the status bar says so.
 - A queued read/flag change wins over an older value arriving in a delta page, so the list
   never flickers back to unread while the change is on its way.
-- Search: `body_fts` is an FTS5 table keyed by the `bodies` rowid. `put_body` adds the text and
+- Search: the filter box's text is parsed by `query.py` (terms, dates, flags, scope);
+  `Store.list_messages` turns it into SQL (header terms are always local; plain words and
+  `body:` may be satisfied by server hits). `bccRecipients` is stored (`bcc_recipients`), so
+  the update that added it re-downloads headers once. `body_fts` is an FTS5 table keyed by the `bodies` rowid. `put_body` adds the text and
   a trigger removes it when a body is evicted, so the index never outgrows the cache. Bodies
   cached before the index existed are indexed once on upgrade.

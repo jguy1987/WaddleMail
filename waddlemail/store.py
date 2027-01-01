@@ -10,6 +10,7 @@ from email.utils import parseaddr
 from pathlib import Path
 
 from .graph import DELTA_QUERY_VERSION, PROP_LAST_VERB, PROP_SIZE, meeting_kind
+from .query import HEADER_FIELDS, Query, Term, parse
 from .text import body_text
 
 SCHEMA = """
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS messages(
     preview TEXT,
     to_recipients TEXT,             -- JSON [[name, address], ...]
     cc_recipients TEXT,
+    bcc_recipients TEXT,            -- only on mail you sent or drafted
     importance TEXT,                -- low / normal / high
     flag TEXT,                      -- notFlagged / flagged / complete
     last_verb INTEGER,              -- 102 replied, 103 replied all, 104 forwarded
@@ -120,6 +122,20 @@ CREATE TABLE IF NOT EXISTS outbox(
     payload TEXT NOT NULL,          -- JSON (outbox.make_payload), updated after each try
     error TEXT,                     -- why the last try failed
     refused INTEGER DEFAULT 0       -- 1: the server refused it: waits for you, not retried
+);
+-- Messages the server holds for later delivery (Send later): id -> when it goes out. Only so
+-- the list can say so; the server does the sending.
+CREATE TABLE IF NOT EXISTS scheduled(
+    message_id TEXT PRIMARY KEY,
+    due REAL NOT NULL               -- epoch seconds
+);
+-- "Remind me about this message" (follow-ups): when to bring it back up. The subject and sender
+-- are copied, so the reminder still reads right if the message moves or is deleted.
+CREATE TABLE IF NOT EXISTS follow_ups(
+    message_id TEXT PRIMARY KEY,
+    due TEXT NOT NULL,              -- ISO UTC
+    subject TEXT,
+    sender TEXT
 );
 -- Pictures a cached body shows with cid: links (its inline attachments), by content id
 -- (cid_key). They count toward the body's size in the cache, and leave with it.
@@ -242,6 +258,7 @@ CREATE TABLE IF NOT EXISTS recipients(
 _NEW_MESSAGE_COLUMNS = {
     "to_recipients": "TEXT", "cc_recipients": "TEXT", "importance": "TEXT", "flag": "TEXT",
     "last_verb": "INTEGER", "size": "INTEGER", "categories": "TEXT",
+    "bcc_recipients": "TEXT",
 }
 
 def is_mutable_id(message_id: str) -> bool:
@@ -261,10 +278,11 @@ LIMIT 1"""
 _UPSERT_MESSAGE = """
 INSERT INTO messages(id, folder_id, conversation_id, subject, sender_name, sender_addr,
                      received, is_read, has_attachments, preview, to_recipients, cc_recipients,
-                     importance, flag, last_verb, size, meeting, categories)
+                     bcc_recipients, importance, flag, last_verb, size, meeting, categories)
 VALUES(:id, :folder_id, :conversation_id, :subject, :sender_name, :sender_addr,
        :received, COALESCE(:is_read, 0), COALESCE(:has_attachments, 0), :preview,
-       :to_recipients, :cc_recipients, :importance, :flag, :last_verb, :size, :meeting,
+       :to_recipients, :cc_recipients, :bcc_recipients, :importance, :flag, :last_verb, :size,
+       :meeting,
        COALESCE(:categories, '[]'))
 ON CONFLICT(id) DO UPDATE SET
     folder_id       = CASE WHEN EXISTS(SELECT 1 FROM pending p
@@ -289,6 +307,7 @@ ON CONFLICT(id) DO UPDATE SET
     preview         = COALESCE(excluded.preview, preview),
     to_recipients   = COALESCE(excluded.to_recipients, to_recipients),
     cc_recipients   = COALESCE(excluded.cc_recipients, cc_recipients),
+    bcc_recipients  = COALESCE(excluded.bcc_recipients, bcc_recipients),
     importance      = COALESCE(excluded.importance, importance),
     last_verb       = COALESCE(excluded.last_verb, last_verb),
     size            = COALESCE(excluded.size, size),
@@ -341,6 +360,7 @@ def _row_from_item(item: dict, folder_id: str) -> dict:
         "preview": item.get("bodyPreview"),
         "to_recipients": people("toRecipients"),
         "cc_recipients": people("ccRecipients"),
+        "bcc_recipients": people("bccRecipients"),
         "importance": item.get("importance"),
         "flag": (item.get("flag") or {}).get("flagStatus") if "flag" in item else None,
         "last_verb": prop(PROP_LAST_VERB),
@@ -683,51 +703,166 @@ class Store:
             )
             return cur.rowcount
 
-    def list_messages(self, folder_id: str, limit: int = -1, offset: int = 0,
-                      since: str | None = None, search: str = "", unread: bool = False,
-                      flagged: bool = False, attachments: bool = False,
-                      also_ids: list[str] | None = None) -> list[sqlite3.Row]:
-        """Newest first; `limit` -1 means no limit. `since` (ISO timestamp) hides older mail
-        without deleting it.
+    def my_addresses(self) -> list[str]:
+        """Every address that is you: each account's sign-in address and each shared mailbox's
+        (lower case); what `to:me`, `cc:me`, `from:me` and `bcc:me` stand for."""
+        out: list[str] = []
+        for m in self.mailbox_rows():
+            for addr in (m["address"] or m["display_name"],):
+                if addr and "@" in addr and addr.lower() not in out:
+                    out.append(addr.lower())
+        return out
 
-        `search` keeps messages where every word appears in the sender, recipients, subject or
-        preview (anywhere in the text), or starts a word in the cached body. While searching,
-        `since` is ignored (a search should find old mail too), and `also_ids` (server search
-        hits) are kept as well. The flags narrow the list further.
+    def folders_in_scope(self, folder_id: str, scope: str) -> list[str] | None:
+        """The folders a search of `scope` ("folder", "mailbox", "all") from `folder_id`
+        covers; None for the one folder."""
+        if scope == "all":
+            return [r["id"] for r in self.folder_rows()]
+        if scope == "mailbox":
+            mailbox = self.folder_mailbox(folder_id)
+            return [r["id"] for r in self.folder_rows(mailbox)] if mailbox else None
+        return None
+
+    def list_messages(self, folder_id: str, limit: int = -1, offset: int = 0,
+                      since: str | None = None, search: "str | Query" = "", unread: bool = False,
+                      flagged: bool = False, attachments: bool = False,
+                      also_ids: list[str] | None = None,
+                      folder_ids: list[str] | None = None) -> list[sqlite3.Row]:
+        """Newest first; `limit` -1 means no limit. `since` (ISO timestamp) hides older mail
+        without deleting it. `folder_ids` searches those folders instead of `folder_id`.
+
+        `search` is the filter box's text (see waddlemail.query) or a parsed Query. A plain
+        word must appear in the sender, recipients, subject or preview (anywhere in the text),
+        or start a word in the cached body; `from:`, `to:`, `cc:`, `bcc:`, `subject:`,
+        `category:` look at that header only, `body:` at the cached body, a date range at the
+        received time. While searching, `since` is ignored (a search should find old mail
+        too), and `also_ids` (server search hits) stand in for the body match of plain words
+        and `body:` terms (the server has the bodies; this computer may not). The flags
+        narrow the list further.
         """
+        q = search if isinstance(search, Query) else parse(search)
         sql = ("SELECT m.*, (b.message_id IS NOT NULL) AS has_body "
-               "FROM messages m LEFT JOIN bodies b ON b.message_id = m.id "
-               "WHERE m.folder_id=?")
-        args: list = [folder_id]
-        words = search.split()
-        if since and not words:
+               "FROM messages m LEFT JOIN bodies b ON b.message_id = m.id WHERE ")
+        args: list = []
+        if folder_ids is not None:
+            sql += "m.folder_id IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps(folder_ids))
+        else:
+            sql += "m.folder_id=?"
+            args.append(folder_id)
+        if since and q.empty:
             sql += " AND m.received >= ?"
             args.append(since)
-        if words:
-            local, local_args = [], []
-            for word in words:
-                like = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace(
-                    "_", "\\_") + "%"
-                alts = [f"m.{col} LIKE ? ESCAPE '\\'" for col in _SEARCH_COLUMNS]
-                local_args.extend([like] * len(_SEARCH_COLUMNS))
-                if any(ch.isalnum() for ch in word):  # FTS can't match pure punctuation
-                    alts.append("m.id IN (SELECT message_id FROM body_fts WHERE body_fts MATCH ?)")
-                    local_args.append('"' + word.replace('"', '""') + '"*')
-                local.append("(" + " OR ".join(alts) + ")")
-            clause = " AND ".join(local)
-            if also_ids:
-                clause = f"({clause}) OR m.id IN (SELECT value FROM json_each(?))"
-                local_args.append(json.dumps(also_ids))
-            sql += f" AND ({clause})"
-            args.extend(local_args)
-        if unread:
+        if not q.empty:
+            where, wargs = self._query_sql(q, also_ids)
+            sql += where
+            args.extend(wargs)
+        if unread or q.unread is True:
             sql += " AND m.is_read = 0"
-        if flagged:
+        if q.unread is False:
+            sql += " AND m.is_read = 1"
+        if flagged or q.flagged:
             sql += " AND m.flag = 'flagged'"
-        if attachments:
+        if attachments or q.attachments:
             sql += " AND m.has_attachments = 1"
         sql += " ORDER BY m.received DESC LIMIT ? OFFSET ?"
         return self.conn.execute(sql, (*args, limit, offset)).fetchall()
+
+    def _query_sql(self, q: Query, also_ids: list[str] | None) -> tuple[str, list]:
+        """The AND-ed conditions (starting " AND ...") for a parsed query's text terms, dates
+        and importance."""
+        me = self.my_addresses()
+        sql, args = "", []
+
+        def like(value: str) -> str:
+            esc = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return "%" + esc + "%"
+
+        def cols(columns, value: str) -> tuple[list[str], list]:
+            return ([f"COALESCE(m.{c}, '') LIKE ? ESCAPE '\\'" for c in columns],
+                    [like(value)] * len(columns))
+
+        def anyone(columns, addresses) -> tuple[str, list]:
+            if not addresses:
+                return "0", []
+            alts, a = [], []
+            for addr in addresses:
+                c, v = cols(columns, addr)
+                alts += c
+                a += v
+            return "(" + " OR ".join(alts) + ")", a
+
+        def body_match(value: str) -> tuple[str, list]:
+            if not any(ch.isalnum() for ch in value):  # FTS can't match pure punctuation
+                return "0", []
+            return ("m.id IN (SELECT message_id FROM body_fts WHERE body_fts MATCH ?)",
+                    ['"' + value.replace('"', '""') + '"*'])
+
+        def header(t: Term) -> tuple[str, list]:
+            v = t.value
+            mine = v.lower() == "me"
+            if t.field == "from":
+                return (anyone(("sender_addr",), me) if mine
+                        else _or(*cols(("sender_name", "sender_addr"), v)))
+            if t.field in ("to", "cc"):
+                col = t.field + "_recipients"
+                return anyone((col,), me) if mine else _or(*cols((col,), v))
+            if t.field == "bcc":
+                if not mine:
+                    return _or(*cols(("bcc_recipients",), v))
+                # You can't see who was Bcc'd on mail you received. It's the likely reason
+                # you got a message that names you neither in To nor in Cc.
+                sent_by_me, a1 = anyone(("sender_addr",), me)
+                to_me, a2 = anyone(("to_recipients", "cc_recipients"), me)
+                listed, a3 = anyone(("bcc_recipients",), me)
+                return (f"({listed} OR (NOT {to_me} AND NOT {sent_by_me}"
+                        " AND m.sender_addr IS NOT NULL))", a3 + a2 + a1)
+            if t.field == "subject":
+                return _or(*cols(("subject",), v))
+            return _or(*cols(("categories",), v))  # category
+
+        def _or(parts, a):
+            return "(" + " OR ".join(parts) + ")", a
+
+        def text(t: Term) -> tuple[str, list]:
+            if t.field == "body":
+                return body_match(t.value)
+            if t.field is None:
+                c, a = cols(_SEARCH_COLUMNS, t.value)
+                b, ba = body_match(t.value)
+                return "(" + " OR ".join(c + [b]) + ")", a + ba
+            return header(t)
+
+        loose: list[str] = []   # plain words and body: the server's hits can stand in
+        loose_args: list = []
+        for t in q.terms:
+            clause, a = text(t)
+            if t.negate:
+                sql += f" AND NOT {clause}"
+                args += a
+            elif t.field in HEADER_FIELDS:
+                sql += f" AND {clause}"
+                args += a
+            else:
+                loose.append(clause)
+                loose_args += a
+        if loose:
+            clause = " AND ".join(loose)
+            if also_ids:
+                clause = f"({clause}) OR m.id IN (SELECT value FROM json_each(?))"
+                loose_args.append(json.dumps(also_ids))
+            sql += f" AND ({clause})"
+            args += loose_args
+        if q.after:
+            sql += " AND m.received >= ?"
+            args.append(q.after.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if q.before:
+            sql += " AND m.received < ?"
+            args.append(q.before.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if q.importance:
+            sql += " AND COALESCE(m.importance, 'normal') = ?"
+            args.append(q.importance)
+        return sql, args
 
     def set_verbs(self, verbs: dict[str, int | None]) -> None:
         """Replied (102) / replied to all (103) / forwarded (104), or None, per message."""
@@ -1407,6 +1542,37 @@ class Store:
         with self.conn as c:
             c.execute("DELETE FROM outbox WHERE id=?", (item_id,))
 
+    def schedule_add(self, message_id: str, due: float) -> None:
+        with self.conn as c:
+            c.execute("DELETE FROM scheduled WHERE due < ?", (time.time() - 86400,))
+            c.execute("INSERT OR REPLACE INTO scheduled(message_id, due) VALUES(?,?)",
+                      (message_id, due))
+
+    def scheduled_map(self) -> dict[str, float]:
+        """Server-held messages still waiting for their send time: id -> when."""
+        return dict(self.conn.execute("SELECT message_id, due FROM scheduled WHERE due > ?",
+                                      (time.time(),)).fetchall())
+
+    # -- follow-up reminders -------------------------------------------------
+    def follow_up_set(self, message_id: str, due: str, subject: str, sender: str) -> None:
+        with self.conn as c:
+            c.execute("INSERT OR REPLACE INTO follow_ups(message_id, due, subject, sender)"
+                      " VALUES(?,?,?,?)", (message_id, due, subject, sender))
+
+    def follow_up_remove(self, message_id: str) -> None:
+        with self.conn as c:
+            c.execute("DELETE FROM follow_ups WHERE message_id=?", (message_id,))
+
+    def follow_up_map(self) -> dict[str, str]:
+        """Message id -> when it will remind you."""
+        return dict(self.conn.execute("SELECT message_id, due FROM follow_ups").fetchall())
+
+    def follow_ups_due(self, now_iso: str) -> list[sqlite3.Row]:
+        """Reminders that have gone off, as reminder rows (id, subject, sender, follow_due)."""
+        return self.conn.execute(
+            "SELECT message_id AS id, subject, sender, due AS follow_due FROM follow_ups"
+            " WHERE due <= ? ORDER BY due", (now_iso,)).fetchall()
+
     def outbox_counts(self) -> dict[str, int]:
         """Waiting messages per mailbox."""
         return dict(self.conn.execute(
@@ -1420,8 +1586,17 @@ class Store:
             p = json.loads(item["payload"])
             row = dict.fromkeys(cols)
             text = body_text("html" if p["html"] else "text", p["body"])
-            note = (f"Not sent: {item['error']}" if item["refused"] else
-                    "Waiting to be sent" + (f" ({item['error']})" if item["error"] else ""))
+            now = time.time()
+            if item["refused"]:
+                note = f"Not sent: {item['error']}"
+            elif p.get("hold_until", 0) > now:
+                note = f"Sending in {int(p['hold_until'] - now) + 1} s (open it to take it back)"
+            elif p.get("deliver_at") and p["deliver_at"] > now:
+                when = dt.datetime.fromtimestamp(p["deliver_at"]).strftime("%a %b %d, %H:%M")
+                note = f"Scheduled for {when}, not on the server yet" + (
+                    f" ({item['error']})" if item["error"] else "")
+            else:
+                note = "Waiting to be sent" + (f" ({item['error']})" if item["error"] else "")
             row.update(id=f"outbox:{item['id']}", folder_id=folder_id, subject=p["subject"],
                        sender_name=me, sender_addr=me, received=item["created"], is_read=1,
                        has_attachments=int(bool(p["attachments"])),

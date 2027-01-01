@@ -39,7 +39,8 @@ SYSTEM = ("syncissues", "conflicts", "localfailures", "serverfailures")
 # Folders that can't contain folders (Exchange refuses, and so does Outlook).
 NO_SUBFOLDERS = frozenset({"outbox", *SYSTEM})
 MESSAGE_FIELDS = (
-    "id,parentFolderId,conversationId,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+    "id,parentFolderId,conversationId,subject,from,toRecipients,ccRecipients,bccRecipients,"
+    "receivedDateTime,"
     "isRead,hasAttachments,importance,flag,bodyPreview,categories"
 )
 CONTACT_FIELDS = (
@@ -101,6 +102,9 @@ class GraphError(Exception):
 
 # A hidden mark on every message we send (a MAPI named property), so a send that may or may not
 # have reached the server can be looked for in Sent Items before trying again.
+# Exchange's "deferred send time" (PidTagDeferredSendTime): a message sent with it set waits in
+# the server's Outbox and is delivered at that time, whether or not any client is running.
+DEFERRED_SEND = "SystemTime 0x3FEF"
 SEND_MARK = "String {6f1c3a52-8d2e-4b7a-9c41-5e0f2d7a9b13} Name WaddleMailSendId"
 
 
@@ -660,17 +664,33 @@ class GraphClient:
             w = w.replace('"', "").replace("\\", "").strip()
             if w:  # lower case, so a word like AND/OR/NOT isn't read as an operator
                 terms.append(w.lower() if w.upper() in ("AND", "OR", "NOT") else w)
-        if not terms:
+        return self.search_kql(folder_id, " AND ".join(terms), limit) if terms else []
+
+    def search_kql(self, folder_id: str | None, kql: str, limit: int = 250,
+                   fallback: str = "") -> list[dict]:
+        """`$search` with a KQL expression (see query.kql) in one folder, or in the whole
+        mailbox (every folder) when `folder_id` is None. If the server refuses it (400) and
+        there is a simpler `fallback` expression (without the date terms), that is tried."""
+        if not kql:
             return []
-        url = f"{self._root}/mailFolders/{quote(folder_id, safe='')}/messages"
-        params = {"$search": '"' + " AND ".join(terms) + '"', "$select": MESSAGE_FIELDS,
-                  "$top": 50}
-        out: list[dict] = []
-        for item in self._paged(url, params=params, headers=_prefer()):
-            out.append(item)
-            if len(out) >= limit:
-                break
-        return out
+        root = (f"{self._root}/mailFolders/{quote(folder_id, safe='')}/messages" if folder_id
+                else f"{self._root}/messages")
+
+        def run(expression: str) -> list[dict]:
+            out: list[dict] = []
+            params = {"$search": '"' + expression + '"', "$select": MESSAGE_FIELDS, "$top": 50}
+            for item in self._paged(root, params=params, headers=_prefer()):
+                out.append(item)
+                if len(out) >= limit:
+                    break
+            return out
+
+        try:
+            return run(kql)
+        except GraphError as exc:
+            if exc.status != 400 or not fallback or fallback == kql:
+                raise
+            return run(fallback)
 
     def update_message(self, message_id: str, changes: dict) -> None:
         """PATCH writable message properties, e.g. {"isRead": True}."""
@@ -856,13 +876,44 @@ class GraphClient:
         self._request(f"{self._root}/messages/{quote(draft_id, safe='')}/send", method="POST",
                       once=True)
 
-    def sent_with_mark(self, mark: str) -> bool:
-        """Whether Sent Items has the message we marked with `mark` (SEND_MARK)."""
+    def where_is(self, message_id: str) -> str:
+        """Where a message we just sent is now, in words (for a message held for later
+        delivery: it should be in the Outbox, with its send time)."""
+        try:
+            m = self._request(f"{self._root}/messages/{quote(message_id, safe='')}",
+                              params={"$select": "parentFolderId,isDraft,sentDateTime",
+                                      "$expand": f"singleValueExtendedProperties($filter=id eq "
+                                                 f"'{DEFERRED_SEND}')"},
+                              headers=_prefer())
+        except GraphError as exc:
+            if exc.status == 404:
+                return "not found anywhere on the server"
+            raise
+        folder = "another folder"
+        for name, label in (("outbox", "the Outbox"), ("sentitems", "Sent Items"),
+                            ("drafts", "Drafts")):
+            try:
+                fid = self._request(f"{self._root}/mailFolders/{name}",
+                                    params={"$select": "id"})["id"]
+            except GraphError:
+                continue
+            if fid == m.get("parentFolderId"):
+                folder = label
+                break
+        due = next((p["value"] for p in m.get("singleValueExtendedProperties", [])), None)
+        return f"in {folder}" + (f", send time {due}" if due else ", no send time set")
+
+    def sent_with_mark(self, mark: str, folders: tuple = ("sentitems",)) -> bool:
+        """Whether Sent Items (and any other `folders`: the Outbox, for a message held for
+        later delivery) has the message we marked with `mark` (SEND_MARK)."""
         flt = (f"singleValueExtendedProperties/Any(ep: ep/id eq '{SEND_MARK}' "
                f"and ep/value eq '{mark}')")
-        data = self._request(f"{self._root}/mailFolders/sentitems/messages",
-                             params={"$filter": flt, "$select": "id", "$top": 1})
-        return bool(data.get("value"))
+        for folder in folders:
+            data = self._request(f"{self._root}/mailFolders/{folder}/messages",
+                                 params={"$filter": flt, "$select": "id", "$top": 1})
+            if data.get("value"):
+                return True
+        return False
 
     def get_draft(self, message_id: str) -> dict:
         """What is needed to go on writing a draft: subject, recipients (Bcc too: the list

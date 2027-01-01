@@ -38,10 +38,15 @@ def render_body(content_type: str, content: str, allow_remote_images: bool = Fal
 
 
 def placeholder(text: str) -> str:
+    # Message bodies stay on white (mail is written for it); the empty states follow the theme.
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QApplication
+    pal = QApplication.palette()
+    bg, fg = pal.color(QPalette.ColorRole.Base).name(), pal.color(QPalette.ColorRole.PlaceholderText).name()
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<style>{_BASE_CSS}</style></head>"
-        f"<body><p style='color:#777'>{html.escape(text)}</p></body></html>"
+        f"<style>{_BASE_CSS}body{{background:{bg}}}</style></head>"
+        f"<body><p style='color:{fg}'>{html.escape(text)}</p></body></html>"
     )
 
 

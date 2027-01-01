@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QTreeView, QWidget,
 )
 
+from .. import query
 from ..categories import DEFAULT_COLOR, names as category_names, readable_on
 from ..store import recipients
 from . import dnd, iconset
@@ -296,6 +297,13 @@ class MessageModel(QAbstractItemModel):
         self.outgoing = False
         self.colors: dict[str, str] = {}  # category name -> colour (the owner keeps it current)
         self.sort_column, self.sort_order = 0, Qt.SortOrder.DescendingOrder
+        self.scheduled: dict[str, float] = {}  # message id -> send time (Send later)
+        self.follow_ups: dict[str, str] = {}   # message id -> when it reminds you
+        self._build_icons()
+        self._bold = QFont()
+        self._bold.setBold(True)
+
+    def _build_icons(self) -> None:
         pal = QApplication.palette()
         self._accent = pal.color(QPalette.ColorRole.Highlight)
         self._dim = pal.color(QPalette.ColorRole.PlaceholderText)
@@ -311,9 +319,15 @@ class MessageModel(QAbstractItemModel):
             ("mail", True): iconset.load_colored("mail", self._accent.name(), "3"),
             ("meeting", False): iconset.load_colored("calendar", self._dim.name()),
             ("meeting", True): iconset.load_colored("calendar", self._accent.name(), "3"),
+            "scheduled": iconset.load_colored("clock", self._accent.name()),
+            "follow_up": iconset.load_colored("bell", self._accent.name()),
         }
-        self._bold = QFont()
-        self._bold.setBold(True)
+
+    def refresh_palette(self) -> None:
+        """The theme changed: the dots and icons that were drawn in its colours, again."""
+        self._build_icons()
+        if self.root.children:
+            self.layoutChanged.emit()
 
     def set_colors(self, colors: dict[str, str]) -> None:
         """The category colours (kept in place: the delegate holds this same dict)."""
@@ -545,7 +559,11 @@ class MessageModel(QAbstractItemModel):
         if key == "to":
             return _people(r["to_recipients"])
         if key == "subject":
-            return r["subject"] or "(no subject)"
+            subject = r["subject"] or "(no subject)"
+            due = self.scheduled.get(r["id"])
+            if due:
+                return f"[Scheduled {_fmt_due(due)}] {subject}"
+            return subject
         if key == "received":
             return _fmt_received(r["received"])
         if key == "size":
@@ -561,6 +579,10 @@ class MessageModel(QAbstractItemModel):
         if key == "read":
             return self.message_icon(r)
         if key == "status":
+            if r["id"] in self.scheduled:
+                return self._icons["scheduled"]
+            if r["id"] in self.follow_ups and not r["last_verb"]:
+                return self._icons["follow_up"]
             return self._icons.get(r["last_verb"])
         if key == "attach" and r["has_attachments"]:
             return self._icons["attach"]
@@ -650,6 +672,22 @@ def _paint_group(painter, opt, node: Node) -> None:
     painter.restore()
 
 
+DENSITIES = (("compact", "&Compact"), ("spaced", "&Spaced"), ("informative", "&Informative"))
+SPACED_EXTRA = 10  # pixels added to a row in the Spaced density
+
+
+def _fmt_due(due: float) -> str:
+    """A send time as "Fri 8:00 AM" (with the date when it's not this week)."""
+    t = dt.datetime.fromtimestamp(due)
+    day = t.strftime("%a") if (t.date() - dt.date.today()).days < 7 else t.strftime("%b %d")
+    return f"{day} {t.strftime('%I:%M %p').lstrip('0')}"
+
+
+def preview_text(row) -> str:
+    """The start of the message body, on one line (the server's preview: ~250 characters)."""
+    return " ".join((row["preview"] or "").split())
+
+
 def _chevron(expanded: bool) -> QIcon:
     return iconset.load("chevron-down" if expanded else "chevron-right")
 
@@ -661,6 +699,16 @@ class RowDelegate(QStyledItemDelegate):
     ARROW = 18   # room for the conversation arrow
     INDENT = 22  # messages inside a conversation
     colors: dict[str, str] | None = None  # category colours (the view sets the model's)
+    density = "compact"                   # compact / spaced / informative (the view sets it)
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        node = index.data(NODE_ROLE)
+        if self.density == "compact" or node is None:
+            return size
+        if self.density == "spaced" or node.kind == GROUP:
+            return QSize(size.width(), size.height() + SPACED_EXTRA)
+        return QSize(size.width(), 2 * option.fontMetrics.height() + 10)  # subject + preview
 
     def paint(self, painter, option, index):
         node = index.data(NODE_ROLE)
@@ -678,7 +726,10 @@ class RowDelegate(QStyledItemDelegate):
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
         text, dim, _ = _palette_colors(opt)
         selected = bool(opt.state & QStyle.StateFlag.State_Selected)
-        rect = opt.rect.adjusted(4, 0, -4, 0)
+        full = opt.rect.adjusted(4, 0, -4, 0)
+        informative = self.density == "informative"
+        rect = QRect(full.left(), full.top() + (3 if informative else 0), full.width(),
+                     full.height() // 2 - 3 if informative else full.height())
         painter.save()
         if node.kind == THREAD:
             expanded = widget is not None and widget.isExpanded(index.siblingAtColumn(0))
@@ -689,6 +740,17 @@ class RowDelegate(QStyledItemDelegate):
             rect.setLeft(rect.left() + self.ARROW)
         elif node.parent is not None and node.parent.kind == THREAD:
             rect.setLeft(rect.left() + self.INDENT)
+        if informative:  # the start of the message, dim, under the subject
+            second = QRect(rect.left(), rect.bottom() + 1, rect.width(),
+                           full.bottom() - rect.bottom())
+            plain = QFont(opt.font)
+            plain.setBold(False)  # (an unread message's row font is bold)
+            painter.setFont(plain)
+            painter.setPen(dim)
+            painter.drawText(second, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                             QFontMetrics(plain).elidedText(
+                                 preview_text(node.row), Qt.TextElideMode.ElideRight,
+                                 second.width()))
         count = f"{node.row['count']}" if node.kind == THREAD else ""
         fm = QFontMetrics(opt.font)
         count_w = fm.horizontalAdvance(count) + 8 if count else 0
@@ -722,37 +784,45 @@ class RowDelegate(QStyledItemDelegate):
 class CompactDelegate(QStyledItemDelegate):
     """Two lines per message: [dot] sender ... date / [arrow] subject ... icons."""
 
-    PAD = 6
     GUTTER = 18  # left strip with the unread dot (and a conversation's arrow)
     INDENT = 14  # messages inside a conversation
 
     def __init__(self, model: MessageModel, parent=None):
         super().__init__(parent)
         self.model = model
+        self.PAD = 6
+        self.lines = 2  # 3 in the Informative density: the start of the message goes last
+
+    def set_density(self, density: str) -> None:
+        self.PAD = 6 + (SPACED_EXTRA // 2 if density == "spaced" else 0)
+        self.lines = 3 if density == "informative" else 2
 
     def sizeHint(self, option, index):
         h = option.fontMetrics.height()
         node = index.data(NODE_ROLE)
         if node is not None and node.kind == GROUP:
             return QSize(200, h + 2 * self.PAD)
-        return QSize(200, 2 * h + 3 * self.PAD)
+        return QSize(200, self.lines * h + (self.lines + 1) * self.PAD)  # (PAD between lines too)
+
+    def _line_h(self, rect: QRect) -> int:
+        return (rect.height() - 2 * self.PAD) // self.lines
 
     def _indent(self, node: Node) -> int:
         return self.INDENT if node.parent is not None and node.parent.kind == THREAD else 0
 
     def dot_rect(self, rect: QRect, node: Node) -> QRect:
         x = rect.left() + self._indent(node)
-        return QRect(x, rect.top(), self.GUTTER + self.PAD, rect.height() // 2)
+        return QRect(x, rect.top(), self.GUTTER + self.PAD, self.PAD + self._line_h(rect))
 
     def arrow_rect(self, rect: QRect, node: Node) -> QRect:
         x = rect.left() + self._indent(node)
-        return QRect(x, rect.top() + rect.height() // 2, self.GUTTER + self.PAD,
-                     rect.height() - rect.height() // 2)
+        y = rect.top() + self.PAD + self._line_h(rect)
+        return QRect(x, y, self.GUTTER + self.PAD, rect.bottom() + 1 - y)
 
     def flag_rect(self, rect: QRect) -> QRect:
-        """The flag icon's spot: bottom right."""
-        half = rect.height() // 2
-        return QRect(rect.right() - 16 - self.PAD - 4, rect.top() + half, 24, half)
+        """The flag icon's spot: right end of the second line."""
+        line_h = self._line_h(rect)
+        return QRect(rect.right() - 16 - self.PAD - 4, rect.top() + self.PAD + line_h, 24, line_h)
 
     def paint(self, painter, option, index):
         node = index.data(NODE_ROLE)
@@ -774,10 +844,21 @@ class CompactDelegate(QStyledItemDelegate):
         mode = QIcon.Mode.Selected if selected else QIcon.Mode.Normal
 
         rect = opt.rect.adjusted(self._indent(node), self.PAD, -self.PAD - 4, -self.PAD)
-        line_h = rect.height() // 2
+        line_h = rect.height() // self.lines
         top = QRect(rect.left() + self.GUTTER + self.PAD, rect.top(),
                     rect.width() - self.GUTTER - self.PAD, line_h)
         bottom = top.translated(0, line_h)
+        if self.lines == 3:  # the start of the message, dim, under the subject
+            third = bottom.translated(0, line_h)
+            painter.save()
+            plain = QFont(opt.font)
+            plain.setBold(False)
+            painter.setFont(plain)
+            painter.setPen(dim)
+            painter.drawText(third, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             QFontMetrics(plain).elidedText(
+                                 preview_text(r), Qt.TextElideMode.ElideRight, third.width()))
+            painter.restore()
         painter.save()
 
         if _meeting(r):  # a meeting message: a calendar where the dot goes
@@ -918,6 +999,7 @@ class MessageListView(QTreeView):
         h.sortIndicatorChanged.connect(self._on_sort_changed)
 
         self.compact = False
+        self.density = "compact"
         self._compact_delegate = CompactDelegate(self.model_, self)
         self._wide_state = None
 
@@ -975,18 +1057,34 @@ class MessageListView(QTreeView):
             h.hide()
             self.setItemDelegateForColumn(COL["subject"], self._compact_delegate)
             self.setAlternatingRowColors(False)
-            self.setUniformRowHeights(False)  # headings are shorter than messages
         else:
             self.setItemDelegateForColumn(COL["subject"], None)
             if self._wide_state is not None:
                 h.restoreState(self._wide_state)
             h.show()
             self.setAlternatingRowColors(True)
-            self.setUniformRowHeights(True)
         self.compact = on
+        self._sync_row_heights()
         self.sortByColumn(*sort)  # restoring the header must not undo a sort chosen meanwhile
         self._apply_spans()
         self.doItemsLayout()
+
+    def set_density(self, density: str) -> None:
+        """Compact (as before), Spaced (more room round each row) or Informative (the start of
+        the message under the subject)."""
+        if density not in dict(DENSITIES):
+            density = "compact"
+        self.density = density
+        self._row_delegate.density = density
+        self._compact_delegate.set_density(density)
+        self._sync_row_heights()
+
+    def _sync_row_heights(self) -> None:
+        # Equal rows let the view skip measuring them; two-line rows and roomier ones differ
+        # from their date headings.
+        self.setUniformRowHeights(not self.compact and self.density == "compact")
+        self.doItemsLayout()
+        self.viewport().update()
 
     def header_state(self):
         """The column layout to save: the wide one, even while compact."""
@@ -1256,7 +1354,9 @@ class MessageListView(QTreeView):
 
 class FilterBar(QWidget):
     """Quick filter: Unread / Flagged / Attachment toggles plus one search box.
-    Every word typed must match the sender, recipients, subject, preview or body."""
+    Every word typed must match the sender, recipients, subject, preview or body; operators
+    (`from:`, `to:`, `cc:`, `bcc:`, `subject:`, `after:`, `in:all` ...) narrow it, and the
+    Advanced button is a form that writes them (see waddlemail.query)."""
     changed = Signal()
 
     def __init__(self, parent=None):
@@ -1275,9 +1375,21 @@ class FilterBar(QWidget):
         self.search.addAction(iconset.load("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setToolTip(
             "Every word must appear in the sender, recipients, subject or message text.\n"
+            "Operators: from: to: cc: bcc: subject: body: category: after: before: on: "
+            "has:attachment is:unread is:flagged importance: in:mailbox in:all\n"
+            "(a leading - excludes; quote values with spaces; me stands for you).\n"
             "Downloaded mail is searched at once; the server is searched too, to find mail "
             "that isn't stored on this computer. Esc clears.")
         lay.addWidget(self.search, 1)
+        self.advanced = QToolButton()
+        self.advanced.setText("Advanced")
+        self.advanced.setIcon(iconset.load("sliders-horizontal"))
+        self.advanced.setToolTip("Search by sender, recipients, subject, text, date…, "
+                                 "in this folder, this mailbox or all of them")
+        self.advanced.setAutoRaise(True)
+        self.advanced.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.advanced.clicked.connect(self.show_advanced)
+        lay.addWidget(self.advanced)
         self.sort_button = QToolButton()  # shown in compact mode, where there is no header
         self.sort_button.setAutoRaise(True)
         self.sort_button.setToolTip("Sort messages")
@@ -1308,10 +1420,22 @@ class FilterBar(QWidget):
         """Icon-only toggles and a Sort button, for a narrow list."""
         style = (Qt.ToolButtonStyle.ToolButtonIconOnly if on
                  else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        for b in (self.unread, self.flagged, self.attachments):
+        for b in (self.unread, self.flagged, self.attachments, self.advanced):
             b.setToolButtonStyle(style)
         self.sort_button.setVisible(on)
         self.count.setVisible(not on)
+
+    def show_advanced(self):
+        """The Advanced form, filled from the box; Search puts its text in the box."""
+        from .search_form import SearchForm
+        if getattr(self, "_form", None) is None:
+            self._form = SearchForm(self)
+            self._form.applied.connect(self.search.setText)
+        self._form.popup_at(self.advanced, self.search.text())
+
+    def scope(self) -> str:
+        """Where to look: "folder" (the one open), "mailbox" or "all" (`in:` operator)."""
+        return query.parse(self.search_text()).scope
 
     def focus_search(self):
         self.search.setFocus()

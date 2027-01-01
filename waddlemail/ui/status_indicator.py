@@ -73,6 +73,7 @@ class _Spinner(QWidget):
 
 class StatusIndicator(QWidget):
     clicked = Signal()
+    connection_changed = Signal(str, str)  # (state, detail), when the connection state changes
     _reported = Signal(str, str)  # from any thread -> UI thread
     _progressed = Signal(str)
 
@@ -128,8 +129,11 @@ class StatusIndicator(QWidget):
 
     def _set_connection(self, state: str, detail: str) -> None:
         if (state, detail) != (self.state, self.detail):
+            changed = state != self.state
             self.state, self.detail = state, detail
             self.refresh()
+            if changed:
+                self.connection_changed.emit(state, detail)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -167,7 +171,7 @@ class StatusIndicator(QWidget):
                          "waiting to be sent")
         if self._activities:
             lines.append("Now: " + ", ".join(self._activities.values()))
-        lines.append("Click to sync now")
+        lines.append("Click to sign in" if self.state == graph.SIGNIN else "Click to sync now")
         return "\n".join(lines)
 
     def refresh(self) -> None:

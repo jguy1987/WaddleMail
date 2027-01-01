@@ -1,7 +1,7 @@
 """Preferences dialog."""
 from __future__ import annotations
 
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFontComboBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QSpinBox,
@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..settings import Settings
+from . import spellcheck, theme
 from .tray import MODES
 
 
@@ -82,12 +83,35 @@ class PreferencesDialog(QDialog):
                                   "doesn't follow the theme.")
         self.tray.toggled.connect(self.tray_icon.setEnabled)
         self.tray_icon.setEnabled(self.tray.isChecked())
+        self.delay = QComboBox()
+        for secs, text in ((0, "Send immediately"), (5, "5 seconds"), (10, "10 seconds"),
+                           (30, "30 seconds"), (60, "1 minute")):
+            self.delay.addItem(text, secs)
+        self.delay.setCurrentIndex(max(self.delay.findData(settings.get("send/delay_sec")), 0))
+        self.delay.setToolTip("Keep each message in the Outbox for this long, with an Undo "
+                              "button, before it goes out. (To send at a set time, even with "
+                              "WaddleMail closed, use \"Send later\" in the message window.)")
+        self.accent = QComboBox()
+        dark_now = theme.is_dark(settings.get("view/theme"))
+        for key, text in theme.ACCENT_NAMES:
+            swatch = QPixmap(14, 14)
+            swatch.fill(QColor(theme.ACCENTS[key][1 if dark_now else 0][0]))
+            self.accent.addItem(QIcon(swatch), text, key)
+        self.accent.setCurrentIndex(max(self.accent.findData(settings.get("view/accent")), 0))
+        self.theme = QComboBox()
+        for key, text in theme.MODES:
+            self.theme.addItem(text, key)
+        self.theme.setCurrentIndex(max(self.theme.findData(settings.get("view/theme")), 0))
+        self.theme.setToolTip("Light or dark. \"Match the system\" follows your desktop's choice.")
         self.splash = QCheckBox("Show the splash screen while starting")
         self.splash.setChecked(settings.get("view/splash"))
         self.reminders = QCheckBox("Show event reminders")
         self.reminders.setChecked(settings.get("reminders/enabled"))
         for box in (self.notify, self.reminders, self.tray, self.close_to_tray):
             f.addRow(box)
+        f.addRow("Delay sending:", self.delay)
+        f.addRow("Theme:", self.theme)
+        f.addRow("Accent colour:", self.accent)
         f.addRow("Tray icon:", self.tray_icon)
         f.addRow(self.splash)
         tabs.addTab(general, "General")
@@ -155,6 +179,25 @@ class PreferencesDialog(QDialog):
         fmt.addWidget(self.text_format)
         fmt.addStretch()
         f.addRow("Write new mail in:", fmt)
+        self.attach_check = QCheckBox("Warn me when I mention an attachment but attach nothing")
+        self.attach_check.setChecked(settings.get("compose/attach_check"))
+        f.addRow(self.attach_check)
+        self.spell = QCheckBox("Check spelling as I write")
+        self.spell.setChecked(settings.get("compose/spell") and spellcheck.available())
+        self.spell_lang = QComboBox()
+        self.spell_lang.addItem("Match the system language", "")
+        for tag in spellcheck.languages():
+            self.spell_lang.addItem(tag, tag)
+        self.spell_lang.setCurrentIndex(
+            max(self.spell_lang.findData(settings.get("compose/spell_lang")), 0))
+        if not spellcheck.available() or not spellcheck.languages():
+            self.spell.setEnabled(False)
+            self.spell.setChecked(False)
+            self.spell.setToolTip("Needs pyenchant and a dictionary (Hunspell) installed")
+        self.spell.toggled.connect(self.spell_lang.setEnabled)
+        self.spell_lang.setEnabled(self.spell.isChecked())
+        f.addRow(self.spell)
+        f.addRow("Dictionary:", self.spell_lang)
         self.font_box = QFontComboBox()
         self.font_box.setCurrentFont(QFont(settings.get("compose/font")))
         # A font that isn't installed shows as its stand-in (Calibri as Carlito, say); save
@@ -258,7 +301,7 @@ class PreferencesDialog(QDialog):
         account_id = self.sig_account.currentData()
         html, on_new, on_reply = self._signatures.get(account_id, ("", True, True))
         if html:
-            self.sig_editor.edit.setHtml(html)
+            self.sig_editor.edit.setHtml(self.sig_editor.adapt(html))
         else:
             self.sig_editor.edit.clear()
         self.sig_new.setChecked(on_new)
@@ -268,6 +311,10 @@ class PreferencesDialog(QDialog):
     def _save(self) -> None:
         s = self.s
         s.set("compose/html", self.html_format.isChecked())
+        s.set("compose/attach_check", self.attach_check.isChecked())
+        if self.spell.isEnabled():  # (else it was never on offer: keep what was chosen)
+            s.set("compose/spell", self.spell.isChecked())
+            s.set("compose/spell_lang", self.spell_lang.currentData())
         if self.font_box.currentFont().family() != self._shown_font:
             s.set("compose/font", self.font_box.currentFont().family())
         s.set("compose/size", self.font_size.value())
@@ -282,6 +329,9 @@ class PreferencesDialog(QDialog):
         s.set("tray/show", self.tray.isChecked())
         s.set("tray/close_to_tray", self.close_to_tray.isChecked())
         s.set("tray/icon", self.tray_icon.currentData())
+        s.set("send/delay_sec", self.delay.currentData())
+        s.set("view/theme", self.theme.currentData())
+        s.set("view/accent", self.accent.currentData())
         s.set("view/splash", self.splash.isChecked())
         s.set("reminders/enabled", self.reminders.isChecked())
         s.set("sync/window_days", self.sync_window.days())

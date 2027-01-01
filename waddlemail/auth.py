@@ -23,6 +23,14 @@ class AuthError(Exception):
     pass
 
 
+class SignInRequired(AuthError):
+    """No usable token without the person signing in again (in the browser). Background work
+    gets this at once instead of opening a browser page nobody is looking at."""
+
+
+INTERACTIVE_TIMEOUT = 300  # seconds the browser sign-in may take before it is given up on
+
+
 class TokenStore:
     """Persists the serialized MSAL cache."""
 
@@ -85,7 +93,8 @@ class Authenticator:
             authority=authority or config.AUTHORITY,
             token_cache=self._cache,
         )
-        self._lock = threading.Lock()  # one sign-in at a time
+        self._lock = threading.Lock()   # the token cache, briefly
+        self._interactive = threading.Lock()  # one browser sign-in at a time
 
     def _persist(self) -> None:
         if self._cache.has_state_changed:
@@ -101,41 +110,57 @@ class Authenticator:
             return accounts[0] if accounts else None
         return next((a for a in accounts if a["home_account_id"] == account_id), None)
 
-    def get_token(self, account_id: str | None = None, interactive: bool = True,
+    def get_token(self, account_id: str | None = None, interactive: bool = False,
                   scopes: list[str] | None = None) -> str:
-        """Token for one account (default: the first). Opens the browser if it must.
+        """Token for one account (default: the first).
+
+        Without `interactive` this only uses what is stored (refreshing it if need be) and
+        raises SignInRequired when that isn't enough, so a background request fails at once
+        and shows "Sign-in needed" rather than hanging behind a browser page. With
+        `interactive` (something the person asked for) the browser is opened, for at most
+        INTERACTIVE_TIMEOUT seconds; other requests are not held up meanwhile.
 
         `scopes`: extra permissions a feature needs only when it is used (rooms, editing
         categories), asked for the first time it is: the browser then shows the consent page.
         Without them, the permissions every feature shares (config.SCOPES) are used."""
-        with self._lock:
-            result = None
-            account = self._account(account_id)
-            wanted = scopes or self.scopes
-            if account:
-                result = self._app.acquire_token_silent(wanted, account=account)
-            # (an answer with an error: for extra scopes, that they weren't granted yet)
-            need_consent = scopes and not (result and "access_token" in result)
-            if (not result or need_consent) and interactive:
-                hint = account["username"] if account else None
-                result = self._app.acquire_token_interactive(wanted, login_hint=hint)
-            self._persist()
+        wanted = scopes or self.scopes
+        result, account = self._silent(account_id, wanted)
+        if not (result and "access_token" in result) and interactive:
+            with self._interactive:  # one browser page at a time
+                result, account = self._silent(account_id, wanted)  # (signed in meanwhile?)
+                if not (result and "access_token" in result):
+                    hint = account["username"] if account else None
+                    result = self._app.acquire_token_interactive(
+                        wanted, login_hint=hint, timeout=INTERACTIVE_TIMEOUT)
+                    with self._lock:
+                        self._persist()
         if not result or "access_token" not in result:
-            detail = (result or {}).get("error_description", "sign-in required")
-            raise AuthError(detail)
+            detail = (result or {}).get("error_description") or "sign-in required"
+            log.info("no token for %s: %s", account_id, detail.splitlines()[0])
+            raise SignInRequired(detail)
         return result["access_token"]
+
+    def _silent(self, account_id: str | None, wanted: list[str]):
+        """(MSAL's answer from the stored tokens or None, the account)."""
+        with self._lock:
+            account = self._account(account_id)
+            result = self._app.acquire_token_silent(wanted, account=account) if account else None
+            self._persist()
+        return result, account
 
     def add_account(self, login_hint: str | None = None) -> dict:
         """Interactive sign-in; returns the (new or existing) account. With `login_hint` (an
         email address) the browser's sign-in page starts with it filled in; without, it
         shows the account picker."""
-        with self._lock:
+        with self._interactive:
             if login_hint:
-                result = self._app.acquire_token_interactive(self.scopes, login_hint=login_hint)
+                result = self._app.acquire_token_interactive(
+                    self.scopes, login_hint=login_hint, timeout=INTERACTIVE_TIMEOUT)
             else:
-                result = self._app.acquire_token_interactive(self.scopes,
-                                                             prompt="select_account")
-            self._persist()
+                result = self._app.acquire_token_interactive(
+                    self.scopes, prompt="select_account", timeout=INTERACTIVE_TIMEOUT)
+            with self._lock:
+                self._persist()
         if "access_token" not in result:
             raise AuthError(result.get("error_description", "sign-in cancelled"))
         claims = result.get("id_token_claims") or {}

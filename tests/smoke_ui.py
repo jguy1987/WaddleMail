@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -71,9 +71,9 @@ def offline(self, url, params=None, headers=None, retries=5, method="GET", json=
     raise graph.GraphError("offline", 503)
 
 
-def server_search(self, folder_id, words, limit=250):
+def server_search(self, folder_id, kql, limit=250, fallback=""):
     """The server knows one old message that was never synced."""
-    if "kangaroo" in [w.lower() for w in words]:
+    if "kangaroo" in kql.lower():
         return [{"id": "old1", "parentFolderId": folder_id, "subject": "Kangaroo report 2019",
                  "receivedDateTime": "2019-03-01T10:00:00Z", "isRead": True,
                  "from": {"emailAddress": {"name": "Archive", "address": "a@x.com"}}}]
@@ -123,7 +123,7 @@ class FakeFolders:
 
 server = FakeFolders()
 graph.GraphClient._request = offline
-graph.GraphClient.search_messages = server_search
+graph.GraphClient.search_kql = server_search
 graph.GraphClient.list_folders = lambda self: server.list_folders(self)
 graph.GraphClient.create_folder = lambda self, name, parent_id=None: server.create(self, name, parent_id)
 graph.GraphClient.rename_folder = lambda self, fid, name: server.rename(self, fid, name)
@@ -312,7 +312,40 @@ def checks():
     check("m5" in ids(), "full-text: a word in a cached body")
     check("old1" in ids() and "on server" in w.filter_bar.count.text(),
           "server search adds mail that was never synced")
+    renewed = []
+    w.mailboxes.sign_in_again = lambda: renewed.append(1) or []
+    w.status.report(graph.SIGNIN, "sign-in required")
+    wait(200)
+    check("Sign-in needed" in w.statusBar().currentMessage(), "sign-in needed is announced")
+    w.status.clicked.emit()
+    wait(300)
+    check(renewed == [1], "clicking the indicator signs in again (nothing opened by itself)")
+    w.status.report(graph.ONLINE, "")
+    wait(100)
     QTest.keyClick(w.filter_bar.search, Qt.Key.Key_Escape)
+    for text, want, what in (
+            ("from:priya", ["m1"], "search operator: from:"),
+            ("subject:offsite -from:marcus", ["m6"], "search operator: subject: and a -exclusion"),
+            ("has:attachment is:read", ["m4"], "search operators: has:attachment is:read"),
+            ("on:" + (now - dt.timedelta(hours=80)).astimezone().date().isoformat()
+             + " has:attachment", ["m4"], "search operator: on:<day>"),
+            ("to:me", [], "search operator: to:me (no recipients stored for these)"),
+            ("in:mailbox subject:budget", ["m1"], "search scope: in:mailbox")):
+        w.filter_bar.search.setText(text)
+        wait(400)
+        check(ids() == want, what + f"  {ids()}")
+    w.filter_bar.show_advanced()
+    form = w.filter_bar._form
+    check(form.isVisible() and form.scope.currentData() == "mailbox"
+          and form.subject.text() == "budget",
+          "Advanced search form opens filled from the search box")
+    form.sender.setText("priya")
+    form.apply()
+    check(w.filter_bar.search.text() == "from:priya subject:budget in:mailbox"
+          and not form.isVisible(), "Advanced search writes the operators into the box")
+    wait(400)
+    check(ids() == ["m1"], "...and searches")
+    w.filter_bar.clear()
     w.filter_bar.unread.setChecked(True)
     check(set(ids()) == unread(), "unread toggle")
     w.filter_bar.unread.setChecked(False)
@@ -363,6 +396,11 @@ def checks():
     slow_send_checks()
     picture_checks()
     outbox_checks()
+    delay_checks()
+    follow_up_checks()
+    undo_checks()
+    attachment_reminder_checks()
+    theme_switch_checks()
     tasks_checks()
     account_checks()
     organize_checks()
@@ -1206,7 +1244,7 @@ class FakeOutbox:
                                                   {"id": f"resp{len(self.responses)}"})[1]
         G.update_message = lambda c, mid, changes: self.updates.append((mid, changes))
         G.send_draft = lambda c, did: self.sent_drafts.append(did)
-        G.sent_with_mark = lambda c, mark: any(
+        G.sent_with_mark = lambda c, mark, folders=(): any(
             p["value"] == mark for m in self.sent
             for p in m.get("singleValueExtendedProperties", []))
 
@@ -1790,10 +1828,12 @@ def outbox_checks():
     win = compose_windows()[-1]
     win.subject.setText("While offline")
     win.editor.edit.textCursor().insertText("Sent from the train. ")
+    shown: list[str] = []  # (a background sync may replace the message at once: watch them all)
+    w.statusBar().messageChanged.connect(shown.append)
     win.act_send.trigger()
     wait(500)
     check(win not in compose_windows() and len(st.outbox_items()) == 1
-          and "Outbox" in w.statusBar().currentMessage(),
+          and any("Outbox" in m for m in shown),
           "offline: the message waits in the Outbox and the window closes")
     w.folder_tree.select_folder("out")
     wait(300)
@@ -2249,6 +2289,214 @@ def big_folder_checks():
           and (first.row["size"] or 0) <= (lv.model_.root.children[1].row["size"] or 0),
           "...sorting by another column keeps the selection")
     lv.deleteLater()
+
+
+def delay_checks():
+    """Delay sending (hold in the Outbox, Undo) and Send later (the server's send time)."""
+    import json
+    import time
+    out = FakeOutbox()
+    out.install()
+    w.settings.set("send/delay_sec", 30)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Held back")
+    win.act_send.trigger()
+    wait(500)
+    [item] = st.outbox_items()
+    p = json.loads(item["payload"])
+    check(win not in compose_windows() and p["hold_until"] > time.time() + 20 and not out.sent
+          and w._hold_bar.isVisible() and "Held back" in w._hold_label.text(),
+          "a delayed send waits in the Outbox with a countdown and Undo")
+    w.flush_outbox()
+    wait(500)
+    check(len(st.outbox_items()) == 1 and not out.sent, "...and isn't sent while held")
+    w._undo_hold()
+    wait(300)
+    back = compose_windows()[-1]
+    check(not st.outbox_items() and back.subject.text() == "Held back"
+          and not w._hold_bar.isVisible(), "Undo takes it back to the message window")
+    back.act_send.trigger()
+    wait(300)
+    item = st.outbox_items()[0]
+    p = json.loads(item["payload"])
+    p["hold_until"] = time.time() - 1  # (the delay is over)
+    st.outbox_update(item["id"], p, None)
+    w.flush_outbox()
+    wait(800)
+    check(not st.outbox_items() and [m["subject"] for m in out.sent] == ["Held back"],
+          "when the delay is over it goes out")
+
+    # a message taken out of the Outbox to edit isn't lost when its window is closed
+    w.settings.set("send/delay_sec", 30)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Keep me")
+    win.act_send.trigger()
+    wait(400)
+    w.edit_outbox_item(st.outbox_items()[-1]["id"])
+    wait(300)
+    back = compose_windows()[-1]
+    check(not [i for i in st.outbox_items() if "Keep me" in i["payload"]]
+          and back.back_to_outbox is not None, "editing an Outbox message takes it out...")
+    w._put_back_in_outbox(back)
+    check(any("Keep me" in i["payload"] for i in st.outbox_items()),
+          "...and closing it without sending puts it back")
+    back.sent = True
+    back.close()
+    for i in st.outbox_items():
+        if "Keep me" in i["payload"]:
+            st.outbox_remove(i["id"])
+
+    w.settings.set("send/delay_sec", 0)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Scheduled")
+    when = time.time() + 86400
+    win._send(when)
+    wait(800)
+    check(len(out.sent) == 1 and len(out.sent_drafts) == 1 and not st.outbox_items()
+          and any(e["id"] == "SystemTime 0x3FEF"
+                  for e in out.drafts[-1]["singleValueExtendedProperties"])
+          and "Scheduled" in w.statusBar().currentMessage(),
+          "Send later hands the server a draft with a send time")
+    # ...and the list says so: in the Outbox while it waits here, and once the server has it
+    import time as _t
+    w.settings.set("send/delay_sec", 0)
+    row = {"id": "srv1", "subject": "Quarterly", "received": "2027-01-01T00:00:00Z",
+           "sender_name": "", "sender_addr": "", "is_read": 1, "size": 0, "importance": "normal",
+           "last_verb": None, "flag": "notFlagged", "has_attachments": 0, "to_recipients": "[]",
+           "cc_recipients": "[]", "categories": None, "meeting": 0}
+    model = w.msg_list.model_
+    model.scheduled = {"srv1": _t.time() + 7200}
+    check(model.text(row, "subject").startswith("[Scheduled ") and model.icon(row, "status"),
+          "a message the server holds for later shows its send time in the list")
+    model.scheduled = {}
+    check(model.text(row, "subject") == "Quarterly", "...and a normal one doesn't")
+
+
+def follow_up_checks():
+    """Remind me about a message: it comes back in the reminders, and Dismiss / Snooze work."""
+    import datetime as _dt
+    from waddlemail.ui import schedule_dialog
+    from waddlemail.ui.reminders import reminder_key
+    later = _dt.datetime.now() + _dt.timedelta(days=1)
+    real_exec, real_when = schedule_dialog.ScheduleDialog.exec, schedule_dialog.ScheduleDialog.when
+    schedule_dialog.ScheduleDialog.exec = lambda self: 1
+    schedule_dialog.ScheduleDialog.when = lambda self: later.timestamp()
+    w.remind_me(["m1"])
+    schedule_dialog.ScheduleDialog.exec, schedule_dialog.ScheduleDialog.when = real_exec, real_when
+    check(set(st.follow_up_map()) == {"m1"} and not w.reminders.due(),
+          "Remind me: remembered, and quiet until its time")
+    st.follow_up_set("m1", "2000-01-01T00:00:00Z", "Q4 budget review", "Priya Shah")
+    due = w.reminders.due()
+    check([reminder_key(r)[0] for r in due] == ["msg:m1"], "...then it comes up in the reminders")
+    w.reminders.check()
+    wait(200)
+    check(w.reminder_window.isVisible()
+          and "Follow up: Q4 budget review" in w.reminder_window.list.topLevelItem(0).text(0),
+          "...as \"Follow up: <subject>\"")
+    w.snooze_reminders([("msg:m1", "2000-01-01T00:00:00Z")], 60)
+    check(not w.reminders.due() and "m1" in st.follow_up_map(), "Snooze pushes it back")
+    st.follow_up_set("m1", "2000-01-01T00:00:00Z", "Q4 budget review", "Priya Shah")
+    w.dismiss_reminders([("msg:m1", "2000-01-01T00:00:00Z")])
+    check("m1" not in st.follow_up_map(), "Dismiss clears it")
+    w.reminder_window.hide()
+
+
+def undo_checks():
+    """Moves and deletes can be taken back."""
+    w.folder_tree.select_folder("in")
+    wait(300)
+    trash = st.well_known_folder("a", "deleteditems")
+    mine = [r["id"] for r in st.list_messages("in")][:3]
+    check(len(mine) == 3, "(three messages in the Inbox to work with)")
+    one, two = mine[0], mine[1:]
+    before = st.message_row(one)["folder_id"]
+    w.delete_messages([one])
+    wait(200)
+    check(st.message_row(one)["folder_id"] == trash and w._undo_bar.isVisible()
+          and "Deleted" in w._undo_label.text(), "delete: offers Undo")
+    w.undo_last()
+    wait(200)
+    check(st.message_row(one)["folder_id"] == before and not w._undo_bar.isVisible(),
+          "...Undo puts the message back where it was")
+    w.move_messages(two, trash)
+    wait(200)
+    check({st.message_row(i)["folder_id"] for i in two} == {trash}, "a move of two messages...")
+    w.undo_last()
+    check({st.message_row(i)["folder_id"] for i in two} == {before}, "...is undone together")
+
+
+def attachment_reminder_checks():
+    """Mentioning an attachment without attaching anything asks before sending."""
+    from PySide6.QtWidgets import QMessageBox as MB
+
+    def press(label):
+        def go():
+            for box in QApplication.topLevelWidgets():
+                if isinstance(box, MB) and box.isVisible():
+                    for b in box.buttons():
+                        if b.text().rstrip("…") == label.rstrip("…"):
+                            b.click()
+                            return
+        QTimer.singleShot(300, go)
+
+    out = FakeOutbox()
+    out.install()
+    w.settings.set("send/delay_sec", 0)
+    w.new_mail(to=["Ana Ruiz <ana@x.com>"])
+    wait(200)
+    win = compose_windows()[-1]
+    win.subject.setText("Report")
+    win.editor.edit.textCursor().insertText("Please see the attached report.")
+    press("Attach a file…")
+    shown = []
+    win.attachments.choose_files = lambda: shown.append(1)
+    win.act_send.trigger()
+    wait(500)
+    check(win in compose_windows() and not out.sent and shown,
+          "it mentions an attachment, none attached: asks, and 'Attach a file' keeps the window")
+    press("Send anyway")
+    win.act_send.trigger()
+    wait(800)
+    check(win not in compose_windows() and any(m["subject"] == "Report" for m in out.sent),
+          "...'Send anyway' sends it")
+
+
+def theme_switch_checks():
+    """Switching the theme while running recolours what is on screen, icons included."""
+    from PySide6.QtCore import QSize
+    from waddlemail.ui import theme
+
+    def icon_lightness():
+        img = w.act_reply.icon().pixmap(QSize(32, 32)).toImage()
+        best = max((img.pixelColor(x, y) for x in range(32) for y in range(32)),
+                   key=lambda c: c.alpha())
+        return best.lightness()
+
+    start = w.settings.get("view/theme")
+    w.settings.set("view/theme", "light")
+    w._apply_settings()
+    light_accent, light_icon = w.msg_list.model_._accent.name(), icon_lightness()
+    w.settings.set("view/theme", "dark")
+    w._apply_settings()
+    check(icon_lightness() > light_icon + 60, "switching to dark: toolbar icons turn light")
+    check(w.msg_list.model_._accent.name() != light_accent
+          and QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 60,
+          "...and the list's dots and the palette follow")
+    before = w.msg_list.model_._accent.name()
+    w.settings.set("view/accent", "teal")
+    w._apply_settings()
+    check(w.msg_list.model_._accent.name() != before
+          and QApplication.palette().color(QPalette.ColorRole.Highlight).name() == "#2dd4bf",
+          "an accent colour change recolours the palette and the list's dots at once")
+    w.settings.set("view/accent", "blue")
+    w.settings.set("view/theme", start)
+    w._apply_settings()
 
 
 def _ink(img, x0: int, x1: int) -> int:

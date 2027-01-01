@@ -95,6 +95,14 @@ def format_sent(iso: str | None) -> str:
     return f"{t:%A}, {t:%B} {t.day}, {t.year} {hour}:{t:%M} {'AM' if t.hour < 12 else 'PM'}"
 
 
+_ATTACH_WORDS = re.compile(r"\b(attach(?:ed|ing|ment|ments)?|enclosed|enclosing)\b", re.I)
+
+
+def mentions_attachment(text: str) -> bool:
+    """Whether what you wrote talks about an attachment ("see attached", "I've enclosed…")."""
+    return bool(_ATTACH_WORDS.search(text))
+
+
 @dataclass
 class Outgoing:
     """A finished message; graph_message() is what Graph wants."""

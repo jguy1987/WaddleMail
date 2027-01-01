@@ -17,14 +17,14 @@ from pathlib import Path
 from PySide6.QtCore import (
     QObject, QRunnable, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSplitter,
-    QStackedWidget, QSystemTrayIcon, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSplitter,
+    QPushButton, QStackedWidget, QSystemTrayIcon, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .. import __version__, desktop, graph
+from .. import __version__, desktop, graph, query as search_query
 from ..attachments import Attachment, file_name, reconcile, reconcile_inline, unique_path
 from ..calendars import event_row as calendar_event_row
 from ..calendars import event_span
@@ -57,8 +57,9 @@ from .event_editor import EventEditor, color_icon
 from .reminders import ReminderService, ReminderWindow
 from .folder_pane import FavoritesPane, FolderPane
 from .folder_picker import TOP, FolderPicker
-from .message_list import OUTGOING, FilterBar, MessageListView, OlderMailBar
+from .message_list import DENSITIES, OUTGOING, FilterBar, MessageListView, OlderMailBar
 from .message_view import MessageView, MessageWindow
+from . import theme
 from .preferences import PreferencesDialog
 from .render import placeholder
 from .status_indicator import StatusIndicator
@@ -158,8 +159,43 @@ class MainWindow(QMainWindow):
 
         # Bottom right: connection state and what's happening.
         self.status = StatusIndicator(self.store.pending_count)
-        self.status.clicked.connect(self.sync_current)
+        self.status.clicked.connect(self._status_clicked)
+        self.status.connection_changed.connect(self._connection_changed)
         self.statusBar().addPermanentWidget(self.status)
+        # The countdown (with Undo) for a message held in the Outbox before it goes out.
+        self._hold_item = self._hold_until = self._hold_title = None
+        self._hold_bar = QWidget()
+        hold_lay = QHBoxLayout(self._hold_bar)
+        hold_lay.setContentsMargins(0, 0, 0, 0)
+        self._hold_label = QLabel()
+        undo = QPushButton("Undo")
+        undo.clicked.connect(self._undo_hold)
+        hold_lay.addWidget(self._hold_label)
+        hold_lay.addWidget(undo)
+        self.statusBar().addPermanentWidget(self._hold_bar)
+        self._hold_bar.hide()
+        # "Moved 3 messages to Archive  [Undo]": for a moment after a move or a delete.
+        self._undo_fn = None
+        self._undo_bar = QWidget()
+        undo_lay = QHBoxLayout(self._undo_bar)
+        undo_lay.setContentsMargins(0, 0, 0, 0)
+        self._undo_label = QLabel()
+        undo_button = QPushButton("Undo")
+        undo_button.clicked.connect(self.undo_last)
+        undo_lay.addWidget(self._undo_label)
+        undo_lay.addWidget(undo_button)
+        self.statusBar().addPermanentWidget(self._undo_bar)
+        self._undo_bar.hide()
+        self._undo_timer = QTimer(self)
+        self._undo_timer.setSingleShot(True)
+        self._undo_timer.setInterval(15_000)
+        self._undo_timer.timeout.connect(self._forget_undo)
+        self._hold_tick = QTimer(self)
+        self._hold_tick.setInterval(500)
+        self._hold_tick.timeout.connect(self._tick_hold)
+        self._hold_timer = QTimer(self)  # the delay of the next held message is over
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self.flush_outbox)
         graph.status_hook = self.status.report
         self.mailboxes.progress = self.status.progress
 
@@ -348,6 +384,7 @@ class MainWindow(QMainWindow):
         self.contacts_timer.timeout.connect(self.refresh_contacts)
         self._clean_outbox_files()
         self._apply_settings()
+        theme.listeners.append(self._retheme)  # a later theme change redraws what's here
         self._restore_layout()
 
         self._populate_folders()
@@ -373,6 +410,37 @@ class MainWindow(QMainWindow):
             w.signals.failed.connect(on_failed)
         w.signals.failed.connect(cleanup)
         (pool or self.pool).start(w)
+
+    def _status_clicked(self):
+        """The status indicator: sync now, or, when it says sign-in is needed, sign in."""
+        if self.status.state == graph.SIGNIN:
+            self.sign_in_again()
+        else:
+            self.sync_current()
+
+    def _connection_changed(self, state: str, _detail: str):
+        if state == graph.SIGNIN:  # (nothing opens by itself: a page nobody sees hangs things)
+            self.statusBar().showMessage(
+                "Sign-in needed: click the status indicator (bottom right) to sign in", 30_000)
+
+    def sign_in_again(self):
+        """Sign in again, in the browser, where the stored sign-in no longer works; then sync."""
+        if getattr(self, "_signing_in", False):
+            return
+        self._signing_in = True
+        self.statusBar().showMessage("Signing in… (finish in your browser)")
+
+        def done(_renewed):
+            self._signing_in = False
+            self.statusBar().clearMessage()
+            self.sync_current()
+
+        def failed(msg: str):
+            self._signing_in = False
+            QMessageBox.warning(self, "Sign in", f"Signing in didn't finish.\n\n{msg}")
+
+        self._run(self.mailboxes.sign_in_again, done, on_failed=failed,
+                  activity="Signing in…")
 
     def _on_error(self, msg: str):
         if self.status.state in (graph.OFFLINE, graph.SIGNIN):
@@ -466,15 +534,21 @@ class MainWindow(QMainWindow):
         if inbox_id:  # (the sync this starts is skipped below)
             favorites = self.store.favorite_folders()
             if favorites and favorites[0]["id"] == inbox_id:
-                self.favorites.select_folder(inbox_id)  # the top favorite, in its own box
+                # The top favorite, in its own box. The pane may already show it as current
+                # (the populate above keeps the selection), and then selecting it again
+                # says nothing, so open its folder outright.
+                self.favorites.select_folder(inbox_id, emit=False)
+                self._favorite_selected(inbox_id)
             else:
-                self.folder_tree.select_folder(inbox_id)
+                self.folder_tree.select_folder(inbox_id, emit=False)
+                self._on_folder_selected(inbox_id)
         self._syncing = False
         if error:
             self.statusBar().showMessage(f"Couldn't sync, showing stored mail: {error}", 10_000)
         else:
             self.status.synced()
         self.timer.start()
+        self._schedule_holds()
         self._notify_new(new)  # mail that arrived while WaddleMail was closed
         self.contacts_timer.start()
         self.refresh_contacts()
@@ -762,21 +836,50 @@ class MainWindow(QMainWindow):
                       title, f"Couldn't delete \"{row['name']}\".\n\n{msg}"))
 
     # -- message list ---------------------------------------------------
+    def _box_of(self, message_id: str):
+        """The mailbox a message is in. A search can list mail of other folders (and, with
+        `in:all`, other mailboxes) than the one open, so ask the message, not the folder."""
+        row = self.store.message_row(message_id)
+        box = self.mailboxes.for_folder(row["folder_id"]) if row is not None else None
+        return box or (self.mailboxes.for_folder(self._current_folder)
+                       if self._current_folder else None)
+
+    def _by_mailbox(self, ids: list[str]):
+        """`ids` grouped by their mailbox: [(mailbox, [id, ...]), ...]."""
+        groups: dict[str, tuple] = {}
+        for mid in ids:
+            box = self._box_of(mid)
+            if box is not None:
+                groups.setdefault(box.id, (box, []))[1].append(mid)
+        return list(groups.values())
+
     def _refresh_messages(self):
         if not self._current_folder:
             return
         self.msg_list.model_.set_colors(self.store.category_colors())
         words = self.filter_bar.search_text()
         hits = self._server_hits.get((self._current_folder, words)) if words else None
+        q = search_query.parse(words)
+        folders = self.store.folders_in_scope(self._current_folder, q.scope)
         rows = self.store.list_messages(self._current_folder, since=self._list_cutoff(),
-                                        also_ids=hits, **self.filter_bar.criteria())
+                                        also_ids=hits, folder_ids=folders,
+                                        **{**self.filter_bar.criteria(), "search": q})
         folder = self.store.folder_row(self._current_folder)
         if folder is not None and folder["well_known"] == "outbox" and not words:
             box = self.mailboxes.for_folder(self._current_folder)
             rows = self.store.outbox_rows(folder["mailbox_id"], folder["id"],
                                           box.display_name if box else "") + list(rows)
+        # messages waiting for a send time: held by the server, or still here in the Outbox
+        held = self.store.scheduled_map()
+        for item in self.store.outbox_items():
+            due = json.loads(item["payload"]).get("deliver_at")
+            if due and due > time.time():
+                held[f"outbox:{item['id']}"] = due
+        self.msg_list.model_.scheduled = held
+        self.msg_list.model_.follow_ups = self.store.follow_up_map()
         self.msg_list.folder_id = self._current_folder  # for dragging messages out
-        self.msg_list.set_messages(rows, bool(folder) and folder["well_known"] in OUTGOING)
+        self.msg_list.set_messages(rows, bool(folder) and folder["well_known"] in OUTGOING
+                                   and folders is None)
         self._update_message_actions()
         self._update_older_bar()
         if not words:
@@ -792,20 +895,45 @@ class MainWindow(QMainWindow):
         self.filter_bar.set_count(len(rows), self._search_note if words else "")
 
     def _search_server(self):
-        """Ask the server for matches in the current folder, including mail whose body was
-        never downloaded or that is older than the sync window. Hits are stored like synced
-        mail, then shown alongside the local matches."""
+        """Ask the server for matches (in the current folder, or with `in:mailbox` / `in:all`
+        in every folder of one or all mailboxes), including mail whose body was never
+        downloaded or that is older than the sync window. Hits are stored like synced mail,
+        then shown alongside the local matches."""
         fid, words = self._current_folder, self.filter_bar.search_text()
         box = self.mailboxes.for_folder(fid) if fid else None
         if box is None or not words:
+            return
+        q = search_query.parse(words)
+        boxes = self.mailboxes.all() if q.scope == "all" else [box]
+        asks = []  # (mailbox, folder or None for every folder, KQL, KQL without dates)
+        for b in boxes:
+            me = [b.address or b.display_name]
+            kql = search_query.kql(q, me)
+            if kql:
+                asks.append((b, fid if q.scope == "folder" else None, kql,
+                             search_query.kql(q, me, dates=False)))
+        if not asks:  # nothing the server can look at (only flags, exclusions, ...)
+            self._search_note = ""
+            self.filter_bar.set_count(len(self._listed_ids()), "")
             return
         self._search_gen += 1
         gen = self._search_gen
 
         def job():
-            items = box.graph.search_messages(fid, words.split())
-            self.store.apply_message_changes(fid, items)
-            return gen, fid, words, [i["id"] for i in items]
+            ids: list[str] = []
+            failures: list[str] = []
+            for b, folder, kql, plain in asks:
+                try:
+                    items = b.graph.search_kql(folder, kql, fallback=plain)
+                except Exception as exc:  # one mailbox may be offline or refuse; show the rest
+                    log.info("server search failed for %s: %s", b.display_name, exc)
+                    failures.append(str(exc))
+                    continue
+                self.store.apply_message_changes(folder or fid, items)
+                ids += [i["id"] for i in items]
+            if failures and len(failures) == len(asks):
+                raise RuntimeError(failures[0])
+            return gen, fid, words, ids
 
         def done(payload):
             gen_, fid_, words_, ids = payload
@@ -925,7 +1053,7 @@ class MainWindow(QMainWindow):
                 self._show_outbox_item(self.outbox_id(mid), self.msg_view)
             return
         row = self.store.message_row(mid)
-        box = self.mailboxes.for_folder(self._current_folder)
+        box = self._box_of(mid)
         if row is None or box is None:
             return
         self.msg_view.show_message(row)
@@ -956,7 +1084,7 @@ class MainWindow(QMainWindow):
             self.edit_outbox_item(self.outbox_id(mid))
             return
         row = self.store.message_row(mid)
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
+        box = self._box_of(mid)
         if row is None or box is None:
             return
         if not box.shared and self._is_draft(row):
@@ -1526,6 +1654,10 @@ class MainWindow(QMainWindow):
             return
         source = rows[0]["folder_id"]
         box = self.mailboxes.for_folder(source)
+        if len({self.store.folder_mailbox(r["folder_id"]) for r in rows}) > 1:
+            QMessageBox.information(parent or self, "Messages from several mailboxes",
+                                    "Select messages from one mailbox at a time.")
+            return
         if box is None:
             return
         ids = [r["id"] for r in rows]
@@ -1562,17 +1694,56 @@ class MainWindow(QMainWindow):
                           parent or self, "Copy to folder", f"Couldn't copy {what}.\n\n{msg}"))
             return
         follow = self.msg_list.neighbor_after(set(ids))  # Outlook moves on to the next one
+        origins = {r["id"]: r["folder_id"] for r in rows}
         moved = self.store.move_messages(box.id, ids, dest)
         if not moved:
             return
-        if source == self._current_folder:
+        if source == self._current_folder or self.filter_bar.scope() != "folder":
             selected = set(self.msg_list.selected_ids())
             self._refresh_messages()
             if selected & set(moved) and follow:
                 self.msg_list.select_id(follow)
         self._counts_changed()
         self._send_timer.start()
-        self.statusBar().showMessage(status or f"Moved {what} to {name}", 4000)
+        text = status or f"Moved {what} to {name}"
+        self.statusBar().showMessage(text, 4000)
+        undo_ids = {i: origins[i] for i in moved}
+        self._offer_undo(text, lambda: self._undo_move(box, undo_ids))
+
+    # -- undo ----------------------------------------------------------------
+    def _offer_undo(self, text: str, fn) -> None:
+        """Say what was done and offer to take it back for a little while (Ctrl+Z in the
+        message list too)."""
+        self._undo_fn = fn
+        self._undo_label.setText(text)
+        self._undo_bar.show()
+        self._undo_timer.start()
+
+    def _forget_undo(self) -> None:
+        self._undo_fn = None
+        self._undo_bar.hide()
+
+    def undo_last(self) -> None:
+        fn = self._undo_fn
+        self._forget_undo()
+        if fn is not None:
+            fn()
+
+    def _undo_move(self, box, origins: dict[str, str]) -> None:
+        """Put moved (or deleted) messages back in the folders they came from."""
+        by_folder: dict[str, list[str]] = {}
+        for mid, folder in origins.items():
+            by_folder.setdefault(folder, []).append(mid)
+        back = []
+        for folder, mids in by_folder.items():
+            back += self.store.move_messages(box.id, mids, folder)
+        self._refresh_messages()
+        self._counts_changed()
+        self._send_timer.start()
+        if back:
+            self.msg_list.select_id(back[0])
+        self.statusBar().showMessage(
+            f"Put {len(back)} message{'s' if len(back) != 1 else ''} back", 4000)
 
     # -- deleting ------------------------------------------------------------
     def _in_trash(self, folder_id: str) -> bool:
@@ -1604,6 +1775,10 @@ class MainWindow(QMainWindow):
             return False
         source = rows[0]["folder_id"]
         box = self.mailboxes.for_folder(source)
+        if len({self.store.folder_mailbox(r["folder_id"]) for r in rows}) > 1:
+            QMessageBox.information(parent or self, "Messages from several mailboxes",
+                                    "Select messages from one mailbox at a time.")
+            return False
         if box is None:
             return False
         ids = [r["id"] for r in rows]
@@ -1620,7 +1795,7 @@ class MainWindow(QMainWindow):
             return False
         follow = self.msg_list.neighbor_after(set(ids))
         gone = self.store.delete_messages(box.id, ids)
-        if source == self._current_folder:
+        if source == self._current_folder or self.filter_bar.scope() != "folder":
             selected = set(self.msg_list.selected_ids())
             self._refresh_messages()
             if selected & set(gone) and follow:
@@ -1763,16 +1938,12 @@ class MainWindow(QMainWindow):
             self.mark_read([self._current_message], True)
 
     def mark_read(self, ids: list[str], read: bool):
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
-        if box is None or not ids:
-            return
-        self._local_change(self.store.set_read(box.id, ids, read))
+        for box, group in self._by_mailbox(ids):
+            self._local_change(self.store.set_read(box.id, group, read))
 
     def set_flag(self, ids: list[str], status: str):
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
-        if box is None or not ids:
-            return
-        self._local_change(self.store.set_flag(box.id, ids, status))
+        for box, group in self._by_mailbox(ids):
+            self._local_change(self.store.set_flag(box.id, group, status))
 
     def _toggle_read(self, ids: list[str]):
         rows = [self.store.message_row(i) for i in ids]
@@ -1809,19 +1980,22 @@ class MainWindow(QMainWindow):
     def categorize(self, ids: list[str], name: str | None):
         """Put messages in a category (out of it, when they all are already); `name` None
         takes them out of every category."""
-        box = self.mailboxes.for_folder(self._current_folder) if self._current_folder else None
-        if box is None or not ids:
-            return
         rows = [r for r in map(self.store.message_row, ids) if r is not None]
+        if not rows:
+            return
         have = [category_names(r["categories"]) for r in rows]
-        if name is None:
-            changed = []
-            for r, h in zip(rows, have):
-                changed += self.store.set_message_categories(box.id, [r["id"]], remove=h)
-        elif should_add(have, name):
-            changed = self.store.set_message_categories(box.id, ids, add=[name])
-        else:
-            changed = self.store.set_message_categories(box.id, ids, remove=[name])
+        add = name is not None and should_add(have, name)
+        changed = []
+        for box, group in self._by_mailbox([r["id"] for r in rows]):
+            if name is None:
+                for r in rows:
+                    if r["id"] in group:
+                        changed += self.store.set_message_categories(
+                            box.id, [r["id"]], remove=category_names(r["categories"]))
+            elif add:
+                changed += self.store.set_message_categories(box.id, group, add=[name])
+            else:
+                changed += self.store.set_message_categories(box.id, group, remove=[name])
         self._local_change(changed)
 
     def set_task_category(self, ids: list[str], name: str, on: bool):
@@ -2082,6 +2256,9 @@ class MainWindow(QMainWindow):
         self._split_states = {"right": s.get("window/split_right"),
                               "bottom": s.get("window/split_bottom")}
         self.msg_list.restore_header(s.get("list/header"))
+        density = s.get("list/density")
+        self.msg_list.set_density(density)
+        self._density_actions[self.msg_list.density].setChecked(True)
         self._apply_list_options()
         self.act_filter_bar.setChecked(s.get("view/filter_bar"))
         self.filter_bar.setVisible(s.get("view/filter_bar"))
@@ -2104,6 +2281,7 @@ class MainWindow(QMainWindow):
         s.set("list/header", self.msg_list.header_state())
         s.set("view/reading_pane", self._pane_mode)
         s.set("view/filter_bar", self.act_filter_bar.isChecked())
+        s.set("list/density", self.msg_list.density)
         s.set("list/threads", self.act_threads.isChecked())
         s.set("list/date_groups", self.act_date_groups.isChecked())
         for win in list(self._windows):
@@ -2223,6 +2401,14 @@ class MainWindow(QMainWindow):
             "Create &task from message…", lambda: self.task_from_message(),
             icon="square-check-big")
         self.act_task.setToolTip("A task to follow this message up, linked to it")
+        undo_key = QShortcut(QKeySequence("Ctrl+Z"), self.msg_list)  # (the list only)
+        undo_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        undo_key.activated.connect(self.undo_last)
+        self.act_remind = self._list_action(
+            "&Remind me…", lambda: self.remind_me(), "Ctrl+Alt+R", icon="bell")
+        self.act_remind.setToolTip("Bring this message back up at a time you choose")
+        self.act_unremind = self._list_action(
+            "Clear re&minder", lambda: self.clear_reminder(), icon="x")
         self.msg_list.addAction(self._separator())
         self.act_delete = self._list_action(
             "&Delete", lambda: self.delete_messages(sel()), QKeySequence.StandardKey.Delete,
@@ -2234,7 +2420,8 @@ class MainWindow(QMainWindow):
         self._message_actions = [self.act_open, self.act_mark_read, self.act_mark_unread,
                                  self.act_toggle_read, self.act_toggle_flag,
                                  self.act_flag_complete, self.act_move, self.act_copy_to,
-                                 self.act_task, self.act_delete, self.act_delete_forever]
+                                 self.act_task, self.act_remind, self.act_unremind,
+                                 self.act_delete, self.act_delete_forever]
 
         self.act_threads = QAction("Group by &conversation", self)
         self.act_threads.setCheckable(True)
@@ -2250,6 +2437,14 @@ class MainWindow(QMainWindow):
         self.act_filter_bar.toggled.connect(self._set_filter_bar)
         self.act_focus_filter = self._action("&Filter messages…", self._focus_filter,
                                              "Ctrl+Shift+K")
+        self._density_actions: dict[str, QAction] = {}
+        density_group = QActionGroup(self)
+        for key, label in DENSITIES:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.triggered.connect(lambda checked=False, k=key: self.msg_list.set_density(k))
+            density_group.addAction(act)
+            self._density_actions[key] = act
         self._pane_actions: dict[str, QAction] = {}
         group = QActionGroup(self)
         for mode, label in READING_PANE_MODES:
@@ -2393,6 +2588,9 @@ class MainWindow(QMainWindow):
         pane_menu = view_menu.addMenu("&Reading pane")
         for mode, _label in READING_PANE_MODES:
             pane_menu.addAction(self._pane_actions[mode])
+        density_menu = view_menu.addMenu("List &density")
+        for key, _label in DENSITIES:
+            density_menu.addAction(self._density_actions[key])
         view_menu.addAction(self.act_threads)
         view_menu.addAction(self.act_date_groups)
         view_menu.addAction(self.act_filter_bar)
@@ -2418,6 +2616,8 @@ class MainWindow(QMainWindow):
         msg_menu.addAction(self.act_copy_to)
         msg_menu.addSeparator()
         msg_menu.addAction(self.act_task)
+        msg_menu.addAction(self.act_remind)
+        msg_menu.addAction(self.act_unremind)
         msg_menu.addSeparator()
         msg_menu.addAction(self.act_delete)
         msg_menu.addAction(self.act_delete_forever)
@@ -2444,7 +2644,10 @@ class MainWindow(QMainWindow):
         s = self.settings
         win = ComposeWindow(self._compose_accounts(), suggestions(self.store),
                             {"html": s.get("compose/html"), "font": s.get("compose/font"),
-                             "size": s.get("compose/size"), "color": s.get("compose/color")},
+                             "size": s.get("compose/size"), "color": s.get("compose/color"),
+                             "spell": s.get("compose/spell"),
+                             "attach_check": s.get("compose/attach_check"),
+                             "spell_lang": s.get("compose/spell_lang")},
                             self.store.signature, parent=self, **kwargs)
         win.sendRequested.connect(self.send_message)
         win.draftRequested.connect(self.save_draft)
@@ -2507,7 +2710,7 @@ class MainWindow(QMainWindow):
                             win.original["id"] if win.original is not None and not win.detached
                             else None,
                             win.draft_id, win.attachments.items(), win.originals_known,
-                            win.has_had_attachments, win.had_pictures)
+                            win.has_had_attachments, win.had_pictures, win.deliver_at)
 
     @staticmethod
     def _saved(win: ComposeWindow, p: dict):
@@ -2533,7 +2736,18 @@ class MainWindow(QMainWindow):
             return
         p = self._payload(box, win)
         win.act_send.setEnabled(False)
+        win.act_later.setEnabled(False)
         title = p["subject"] or "(no subject)"
+        delay = 0 if p["deliver_at"] else self.settings.get("send/delay_sec")
+        if delay:  # wait in the Outbox first, so it can be taken back
+            p["hold_until"] = time.time() + delay
+            keep_files(p, self._outbox_folder())
+            item = self.store.outbox_add(box.id, p)
+            win.sent = True  # (closes without asking)
+            win.close()
+            self._outbox_changed()
+            self._show_hold(item, title, p["hold_until"])
+            return
         state = {"item": None, "over": False}  # the Outbox item it waits in; finished?
         started = time.perf_counter()
 
@@ -2595,7 +2809,14 @@ class MainWindow(QMainWindow):
                 self._outbox_changed()
                 return
             self._outbox_changed()
-            self.statusBar().showMessage(f"Sent: {title}", 5000)
+            if p["deliver_at"]:
+                self.store.schedule_add(p["draft_id"], p["deliver_at"])
+                when = dt.datetime.fromtimestamp(p["deliver_at"]).strftime("%a %b %d, %H:%M")
+                self.statusBar().showMessage(
+                    f"Scheduled: \"{title}\" for {when}. The server has it "
+                    f"{p.get('server_says', '(not checked)')}", 20_000)
+            else:
+                self.statusBar().showMessage(f"Sent: {title}", 5000)
             self._answered(p)
             QTimer.singleShot(5000, self.sync_current)  # the reply mark, Sent Items
 
@@ -2615,6 +2836,7 @@ class MainWindow(QMainWindow):
                     "Outbox: open it there to fix it, then send it again.")
                 return
             win.act_send.setEnabled(True)
+            win.act_later.setEnabled(True)
             self._saved(win, p)  # (a draft may have been made: the next try reuses it)
             win.draft_id = p["draft_id"]
             QMessageBox.warning(win, "Send", f"The message wasn't sent.\n\n{msg}")
@@ -2769,6 +2991,9 @@ class MainWindow(QMainWindow):
                         self.store.outbox_update(item["id"], p, str(exc), refused=True)
                         refused.append((p["subject"], str(exc)))
                     continue
+                log.info("outbox: %r sent (%s)", p["subject"], p.get("server_says", "-"))
+                if p.get("deliver_at") and p.get("draft_id"):
+                    self.store.schedule_add(p["draft_id"], p["deliver_at"])
                 self.store.outbox_remove(item["id"])
                 drop_files(p)
                 sent.append(p)
@@ -2776,6 +3001,7 @@ class MainWindow(QMainWindow):
 
         def done(result):
             self._flushing = False
+            self._schedule_holds()
             sent, refused = result
             for p in sent:
                 self._answered(p)
@@ -2792,8 +3018,45 @@ class MainWindow(QMainWindow):
 
         def failed(_msg):
             self._flushing = False
+            self._schedule_holds()
 
         self._run(job, done, on_failed=failed, activity="Sending Outbox…")
+
+    # -- delayed sending ---------------------------------------------------------
+    def _schedule_holds(self):
+        """Wake up when the next held message's delay is over, to send it."""
+        now = time.time()
+        due = [h for i in self.store.outbox_items(refused=False)
+               if (h := json.loads(i["payload"]).get("hold_until", 0))]
+        if not due:
+            self._hold_timer.stop()
+            return
+        self._hold_timer.start(max(int((min(due) - now) * 1000), 0) + 300)
+
+    def _show_hold(self, item_id: int, title: str, until: float):
+        """A line in the status bar with a countdown and Undo, for the message just sent."""
+        self._hold_item, self._hold_title, self._hold_until = item_id, title, until
+        self._hold_bar.show()
+        self._tick_hold()
+        self._hold_tick.start()
+        self._schedule_holds()
+
+    def _tick_hold(self):
+        left = int(self._hold_until - time.time()) + 1
+        item = self.store.outbox_item(self._hold_item) if self._hold_item else None
+        if item is None or left <= 0:
+            self._hold_tick.stop()
+            self._hold_bar.hide()
+            self._hold_item = None
+            return
+        self._hold_label.setText(f"Sending \"{self._hold_title}\" in {left} s")
+
+    def _undo_hold(self):
+        item, self._hold_item = self._hold_item, None
+        self._hold_tick.stop()
+        self._hold_bar.hide()
+        if item is not None:
+            self.edit_outbox_item(item)  # back in a compose window, as you left it
 
     def _show_outbox_item(self, item_id: int, view):
         """A waiting message in the reader: as it will go out."""
@@ -2823,6 +3086,8 @@ class MainWindow(QMainWindow):
                                              if b.id == p["mailbox_id"]), None))
         win.mailbox_id = p["mailbox_id"]
         win.kind, win.draft_id = p["kind"], p["draft_id"]
+        win.deliver_at = p.get("deliver_at")
+        win.back_to_outbox = self._put_back_in_outbox
         win.original = original if original is not None else (
             {"id": p["original_id"]} if p["original_id"] else None)
         win.originals_known = p["originals_known"]
@@ -2831,9 +3096,23 @@ class MainWindow(QMainWindow):
                  resolve_cids(p["body"], {i.content_id.lower(): (i.content_type, i.data)
                                           for i in pictures_of(p)}) if p["html"] else p["body"],
                  attachments_of(p))
+        log.info("outbox: %r taken out to edit", p["subject"])
         self.store.outbox_remove(item_id)  # (its files stay: the window uses them)
         self._outbox_changed()
         self.statusBar().showMessage("Taken out of the Outbox to edit: Send to send it", 6000)
+
+    def _put_back_in_outbox(self, win: ComposeWindow):
+        """A message taken out of the Outbox to edit, closed without sending: back it goes,
+        as it is now."""
+        box = self._sending_box(win)
+        if box is None:
+            return
+        p = self._payload(box, win)
+        keep_files(p, self._outbox_folder())
+        self.store.outbox_add(box.id, p)
+        log.info("outbox: %r put back", p["subject"])
+        self._outbox_changed()
+        self.statusBar().showMessage("Put back in the Outbox", 4000)
 
     # -- calendar ------------------------------------------------------------
     def _calendar_boxes(self):
@@ -3271,8 +3550,48 @@ class MainWindow(QMainWindow):
         self.calendar_page.select_event(event_id)
         self.edit_event(event_id)
 
+    def remind_me(self, ids: list[str] | None = None):
+        """Message > Remind me…: bring the selected message(s) back up at a time you pick."""
+        ids = ids or self.msg_list.selected_ids()
+        rows = [r for r in map(self.store.message_row, ids) if r is not None]
+        if not rows:
+            return
+        from .schedule_dialog import ScheduleDialog
+        dlg = ScheduleDialog(self, "Remind me", "WaddleMail reminds you about "
+                             + (f"\"{rows[0]['subject'] or '(no subject)'}\"" if len(rows) == 1
+                                else f"these {len(rows)} messages") + " at this time.", "Remind me")
+        if not dlg.exec():
+            return
+        due = dt.datetime.fromtimestamp(dlg.when(), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for r in rows:
+            self.store.follow_up_set(r["id"], due, r["subject"] or "",
+                                     r["sender_name"] or r["sender_addr"] or "")
+        self.reminders.check()
+        self._refresh_messages()
+        self.statusBar().showMessage(
+            f"You'll be reminded at {dt.datetime.fromtimestamp(dlg.when()):%a %b %d, %H:%M}", 5000)
+
+    def clear_reminder(self, ids: list[str] | None = None):
+        for mid in ids or self.msg_list.selected_ids():
+            self.store.follow_up_remove(mid)
+        self.reminders.check()
+        self._refresh_messages()
+
+    def _open_message_reminder(self, message_id: str):
+        row = self.store.message_row(message_id)
+        if row is None or not row["folder_id"]:
+            self.statusBar().showMessage("That message is no longer here", 5000)
+            return
+        self.tray.show_window()
+        self.show_page("mail")
+        self.folder_tree.select_folder(row["folder_id"])
+        self.msg_list.select_id(message_id)
+        self.open_message(message_id)
+
     def _open_reminder(self, key: str):
-        if key.startswith("task:"):
+        if key.startswith("msg:"):
+            self._open_message_reminder(key[4:])
+        elif key.startswith("task:"):
             self.tray.show_window()
             self.show_page("tasks")
             self.edit_task(key[5:])
@@ -3280,6 +3599,9 @@ class MainWindow(QMainWindow):
             self._open_event(key)
 
     def dismiss_reminders(self, keys: list):
+        for k, _ in [k for k in keys if k[0].startswith("msg:")]:
+            self.store.follow_up_remove(k[4:])
+        keys = [k for k in keys if not k[0].startswith("msg:")]
         tasks = [k[5:] for k, _ in keys if k.startswith("task:")]
         keys = [k for k in keys if not k[0].startswith("task:")]
         for event_id, start in keys:
@@ -3292,6 +3614,12 @@ class MainWindow(QMainWindow):
     def snooze_reminders(self, keys: list, minutes: int):
         until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=minutes)).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
+        for k, _ in [k for k in keys if k[0].startswith("msg:")]:
+            row = self.store.follow_ups_due("9999")  # (every one: to find this one's text)
+            mine = next((r for r in row if r["id"] == k[4:]), None)
+            if mine is not None:
+                self.store.follow_up_set(k[4:], until, mine["subject"], mine["sender"])
+        keys = [k for k in keys if not k[0].startswith("msg:")]
         tasks = [k[5:] for k, _ in keys if k.startswith("task:")]
         keys = [k for k in keys if not k[0].startswith("task:")]
         for event_id, start in keys:
@@ -3455,8 +3783,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Preferences saved", 3000)
             self.sync_current()  # a longer sync period fetches the extra mail now
 
+    def _retheme(self):
+        """The theme changed while running: what was drawn in the old colours, again."""
+        iconset.load_colored.cache_clear()
+        self.msg_list.model_.refresh_palette()
+        self.msg_list.viewport().update()
+        self._populate_folders()
+        self.tray._redraw()
+
     def _apply_settings(self):
         s = self.settings
+        theme.apply(s.get("view/theme"), s.get("view/accent"))  # (-> _retheme, if it changed)
         self.mailboxes.configure(s.download_days() or 36500,
                                  s.get("cache/max_mb") * 1024 * 1024)
         self.timer.setInterval(s.get("sync/interval_min") * 60_000)

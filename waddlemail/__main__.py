@@ -34,7 +34,15 @@ def main() -> int:
         print(USAGE)
         return 0
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    from logging.handlers import RotatingFileHandler
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:  # a log in the data folder too, for working out what happened after the fact
+        handlers.append(RotatingFileHandler(config.data_dir() / "waddlemail.log",
+                                            maxBytes=500_000, backupCount=2))
+    except OSError:
+        pass
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s",
+                        handlers=handlers)
 
     from PySide6.QtCore import QSize
     from PySide6.QtGui import QIcon
@@ -52,13 +60,17 @@ def main() -> int:
         icon.addFile(str(desktop.icon_png(size)), QSize(size, size))
     app.setWindowIcon(icon)
 
+    from .settings import Settings
+    settings = Settings()
+    from .ui import theme
+    theme.apply(settings.get("view/theme"), settings.get("view/accent"))
+    theme.follow_system(lambda: settings.get("view/theme"), lambda: settings.get("view/accent"))
+
     from . import instance
     files = instance.to_paths(args)
     if files and instance.send_to_running(files):
         return 0  # the WaddleMail already running opens them
 
-    from .settings import Settings
-    settings = Settings()
     splash = None
     if settings.get("view/splash"):
         from .ui.splash import Splash
