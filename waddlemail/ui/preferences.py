@@ -1,7 +1,7 @@
 """Preferences dialog."""
 from __future__ import annotations
 
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFontComboBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QSpinBox,
@@ -91,6 +91,13 @@ class PreferencesDialog(QDialog):
         self.delay.setToolTip("Keep each message in the Outbox for this long, with an Undo "
                               "button, before it goes out. (To send at a set time, even with "
                               "WaddleMail closed, use \"Send later\" in the message window.)")
+        self.accent = QComboBox()
+        dark_now = theme.is_dark(settings.get("view/theme"))
+        for key, text in theme.ACCENT_NAMES:
+            swatch = QPixmap(14, 14)
+            swatch.fill(QColor(theme.ACCENTS[key][1 if dark_now else 0][0]))
+            self.accent.addItem(QIcon(swatch), text, key)
+        self.accent.setCurrentIndex(max(self.accent.findData(settings.get("view/accent")), 0))
         self.theme = QComboBox()
         for key, text in theme.MODES:
             self.theme.addItem(text, key)
@@ -104,6 +111,7 @@ class PreferencesDialog(QDialog):
             f.addRow(box)
         f.addRow("Delay sending:", self.delay)
         f.addRow("Theme:", self.theme)
+        f.addRow("Accent colour:", self.accent)
         f.addRow("Tray icon:", self.tray_icon)
         f.addRow(self.splash)
         tabs.addTab(general, "General")
@@ -323,6 +331,7 @@ class PreferencesDialog(QDialog):
         s.set("tray/icon", self.tray_icon.currentData())
         s.set("send/delay_sec", self.delay.currentData())
         s.set("view/theme", self.theme.currentData())
+        s.set("view/accent", self.accent.currentData())
         s.set("view/splash", self.splash.isChecked())
         s.set("reminders/enabled", self.reminders.isChecked())
         s.set("sync/window_days", self.sync_window.days())

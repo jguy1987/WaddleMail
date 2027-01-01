@@ -61,6 +61,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 - Undo for moves and deletes: an Undo button in the status bar for a few seconds (Ctrl+Z in the message list)
 - Asks before sending a message that mentions an attachment ("see attached") with nothing attached (Preferences > Compose turns it off)
 - Switching the theme recolours the icons and lists at once; no restart
+- Accent colour: Preferences > General > Accent colour (blue, violet, teal, green, orange, rose) for selection, buttons and links, in both themes, changing at once
 - Fixed: a message taken out of the Outbox to edit was lost if its window was closed; it now asks, and can put it back
 - A log file (waddlemail.log in the data folder), and a scheduled message reports where the server put it
 

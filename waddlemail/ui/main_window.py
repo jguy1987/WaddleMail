@@ -384,6 +384,7 @@ class MainWindow(QMainWindow):
         self.contacts_timer.timeout.connect(self.refresh_contacts)
         self._clean_outbox_files()
         self._apply_settings()
+        theme.listeners.append(self._retheme)  # a later theme change redraws what's here
         self._restore_layout()
 
         self._populate_folders()
@@ -3792,8 +3793,7 @@ class MainWindow(QMainWindow):
 
     def _apply_settings(self):
         s = self.settings
-        if theme.apply(s.get("view/theme")):
-            self._retheme()
+        theme.apply(s.get("view/theme"), s.get("view/accent"))  # (-> _retheme, if it changed)
         self.mailboxes.configure(s.download_days() or 36500,
                                  s.get("cache/max_mb") * 1024 * 1024)
         self.timer.setInterval(s.get("sync/interval_min") * 60_000)

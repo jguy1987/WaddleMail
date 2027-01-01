@@ -63,8 +63,8 @@ def main() -> int:
     from .settings import Settings
     settings = Settings()
     from .ui import theme
-    theme.apply(settings.get("view/theme"))
-    theme.follow_system(lambda: settings.get("view/theme"))
+    theme.apply(settings.get("view/theme"), settings.get("view/accent"))
+    theme.follow_system(lambda: settings.get("view/theme"), lambda: settings.get("view/accent"))
 
     from . import instance
     files = instance.to_paths(args)

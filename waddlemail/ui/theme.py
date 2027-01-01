@@ -47,6 +47,20 @@ DARK = {
 }
 
 
+# Accent colours: (light theme, dark theme), each as (accent, second stop of the gradient on the
+# default button). "blue" is the original look.
+ACCENTS = {
+    "blue": (("#3b82f6", "#2563eb"), ("#6a9bff", "#8060f0")),
+    "violet": (("#7c3aed", "#6d28d9"), ("#a78bfa", "#8b5cf6")),
+    "teal": (("#0d9488", "#0f766e"), ("#2dd4bf", "#14b8a6")),
+    "green": (("#16a34a", "#15803d"), ("#4ade80", "#22c55e")),
+    "orange": (("#ea580c", "#c2410c"), ("#fb923c", "#f97316")),
+    "rose": (("#e11d48", "#be123c"), ("#fb7185", "#f43f5e")),
+}
+ACCENT_NAMES = (("blue", "Blue"), ("violet", "Violet"), ("teal", "Teal"), ("green", "Green"),
+                ("orange", "Orange"), ("rose", "Rose"))
+
+
 def is_dark(mode: str) -> bool:
     if mode == "dark":
         return True
@@ -58,12 +72,25 @@ def is_dark(mode: str) -> bool:
     return False
 
 
-def tokens(dark: bool) -> dict[str, str]:
-    return DARK if dark else LIGHT
+def tokens(dark: bool, accent: str = "blue") -> dict[str, str]:
+    """The colours of a theme in an accent colour."""
+    base = dict(DARK if dark else LIGHT)
+    if accent not in ACCENTS:
+        accent = "blue"
+    if accent == "blue":
+        return base
+    main, second = ACCENTS[accent][1 if dark else 0]
+    c = QColor(main)
+    rgb = f"{c.red()},{c.green()},{c.blue()}"
+    hover, press = (0.20, 0.32) if dark else (0.12, 0.22)
+    base.update(accent=main, accent2=second, link=main if dark else second,
+                hover=f"rgba({rgb},{hover})", press=f"rgba({rgb},{press})",
+                on_accent="#0b1020" if c.lightness() > 140 else "#ffffff")
+    return base
 
 
-def palette(dark: bool) -> QPalette:
-    t, p = tokens(dark), QPalette()
+def palette(dark: bool, accent: str = "blue") -> QPalette:
+    t, p = tokens(dark, accent), QPalette()
     R, G = QPalette.ColorRole, QPalette.ColorGroup
     for role, key in ((R.Window, "window"), (R.Base, "base"), (R.AlternateBase, "alt"),
                       (R.WindowText, "text"), (R.Text, "text"), (R.ButtonText, "text"),
@@ -100,8 +127,8 @@ def _arrows(color: str) -> dict[str, str]:
     return out
 
 
-def stylesheet(dark: bool) -> str:
-    t = tokens(dark)
+def stylesheet(dark: bool, accent: str = "blue") -> str:
+    t = tokens(dark, accent)
     r = RADIUS
     sheet = """
 QMainWindow, QDialog {
@@ -242,30 +269,36 @@ QToolTip {
     return out
 
 
-_applied: bool | None = None  # whether the theme now on the application is dark
+_applied: tuple | None = None  # (dark?, accent) of the theme now on the application
+listeners: list = []  # called (no arguments) when a theme replaces another while running
 
 
-def apply(mode: str) -> bool:
+def apply(mode: str, accent: str = "blue") -> bool:
     """Put the theme on the whole application; safe to call again when the setting changes.
-    Returns whether the light/dark side changed (the caller then redraws what it drew in the
-    old colours, see MainWindow._retheme)."""
+    Returns whether it changed something and calls the listeners then, so what was drawn in
+    the old colours can be drawn again (see MainWindow._retheme)."""
     global _applied
     app = QApplication.instance()
     dark = is_dark(mode)
-    if dark == _applied:
+    if accent not in ACCENTS:
+        accent = "blue"
+    if (dark, accent) == _applied:
         return False
     changed = _applied is not None
     if app.style().objectName().lower() != "fusion":
         app.setStyle("Fusion")  # the palette and sheet are drawn on a style that honours both
-    app.setPalette(palette(dark))
-    app.setStyleSheet(stylesheet(dark))
-    _applied = dark
+    app.setPalette(palette(dark, accent))
+    app.setStyleSheet(stylesheet(dark, accent))
+    _applied = (dark, accent)
+    if changed:
+        for fn in list(listeners):
+            fn()
     return changed
 
 
-def follow_system(get_mode) -> None:
+def follow_system(get_mode, get_accent=lambda: "blue") -> None:
     """Re-apply when the desktop flips between light and dark (only matters for "system")."""
     def changed(*_):
         if get_mode() == "system":
-            apply("system")
+            apply("system", get_accent())
     QGuiApplication.styleHints().colorSchemeChanged.connect(changed)

@@ -2488,6 +2488,13 @@ def theme_switch_checks():
     check(w.msg_list.model_._accent.name() != light_accent
           and QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 60,
           "...and the list's dots and the palette follow")
+    before = w.msg_list.model_._accent.name()
+    w.settings.set("view/accent", "teal")
+    w._apply_settings()
+    check(w.msg_list.model_._accent.name() != before
+          and QApplication.palette().color(QPalette.ColorRole.Highlight).name() == "#2dd4bf",
+          "an accent colour change recolours the palette and the list's dots at once")
+    w.settings.set("view/accent", "blue")
     w.settings.set("view/theme", start)
     w._apply_settings()
 

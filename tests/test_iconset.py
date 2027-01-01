@@ -38,3 +38,27 @@ def test_an_icon_follows_the_palette_after_it_was_loaded(qapp):
         assert _ink(icon, QIcon.Mode.Selected).red() > 200  # (selected rows: their own colour)
     finally:
         qapp.setPalette(old)
+
+
+def test_accent_colours(qapp):
+    from waddlemail.ui import theme
+    blue = theme.tokens(True)
+    teal = theme.tokens(True, "teal")
+    assert teal["accent"] != blue["accent"] and teal["accent"] == theme.ACCENTS["teal"][1][0]
+    assert theme.tokens(False, "nonsense") == theme.tokens(False)  # unknown: the default
+    assert theme.tokens(False, "blue")["accent"] == theme.LIGHT["accent"]
+    pal = theme.palette(False, "violet")
+    assert pal.color(QPalette.ColorRole.Highlight).name() == theme.ACCENTS["violet"][0][0]
+    assert "#7c3aed" in theme.stylesheet(False, "violet")
+    old_apply = theme._applied
+    called = []
+    theme.listeners.append(lambda: called.append(1))
+    try:
+        theme._applied = None
+        assert theme.apply("dark", "teal") is False and not called  # (first time: nothing to redo)
+        assert theme.apply("dark", "rose") is True and called      # an accent change redraws
+        assert theme.apply("dark", "rose") is False
+    finally:
+        theme.listeners.clear()
+        theme._applied = old_apply
+        theme.apply("light")
