@@ -240,3 +240,11 @@ def test_held_and_scheduled_messages_say_so_in_the_outbox(tmp_path):
     st.outbox_add("a", later)
     notes = [r["preview"] for r in st.outbox_rows("a", "outbox-folder", "me@x.com")]
     assert notes[0].startswith("Sending in ") and notes[1].startswith("Scheduled for ")
+
+
+def test_scheduled_messages_are_remembered_until_their_time(tmp_path):
+    import time
+    st = make_store(tmp_path)
+    st.schedule_add("m-later", time.time() + 3600)
+    st.schedule_add("m-past", time.time() - 10)
+    assert set(st.scheduled_map()) == {"m-later"}

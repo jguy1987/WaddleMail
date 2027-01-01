@@ -312,7 +312,9 @@ class MessageModel(QAbstractItemModel):
             ("mail", True): iconset.load_colored("mail", self._accent.name(), "3"),
             ("meeting", False): iconset.load_colored("calendar", self._dim.name()),
             ("meeting", True): iconset.load_colored("calendar", self._accent.name(), "3"),
+            "scheduled": iconset.load_colored("clock", self._accent.name()),
         }
+        self.scheduled: dict[str, float] = {}  # message id -> send time (Send later)
         self._bold = QFont()
         self._bold.setBold(True)
 
@@ -546,7 +548,11 @@ class MessageModel(QAbstractItemModel):
         if key == "to":
             return _people(r["to_recipients"])
         if key == "subject":
-            return r["subject"] or "(no subject)"
+            subject = r["subject"] or "(no subject)"
+            due = self.scheduled.get(r["id"])
+            if due:
+                return f"[Scheduled {_fmt_due(due)}] {subject}"
+            return subject
         if key == "received":
             return _fmt_received(r["received"])
         if key == "size":
@@ -562,6 +568,8 @@ class MessageModel(QAbstractItemModel):
         if key == "read":
             return self.message_icon(r)
         if key == "status":
+            if r["id"] in self.scheduled:
+                return self._icons["scheduled"]
             return self._icons.get(r["last_verb"])
         if key == "attach" and r["has_attachments"]:
             return self._icons["attach"]
@@ -653,6 +661,13 @@ def _paint_group(painter, opt, node: Node) -> None:
 
 DENSITIES = (("compact", "&Compact"), ("spaced", "&Spaced"), ("informative", "&Informative"))
 SPACED_EXTRA = 10  # pixels added to a row in the Spaced density
+
+
+def _fmt_due(due: float) -> str:
+    """A send time as "Fri 8:00 AM" (with the date when it's not this week)."""
+    t = dt.datetime.fromtimestamp(due)
+    day = t.strftime("%a") if (t.date() - dt.date.today()).days < 7 else t.strftime("%b %d")
+    return f"{day} {t.strftime('%I:%M %p').lstrip('0')}"
 
 
 def preview_text(row) -> str:

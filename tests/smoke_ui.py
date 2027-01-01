@@ -2357,6 +2357,19 @@ def delay_checks():
                   for e in out.drafts[-1]["singleValueExtendedProperties"])
           and "Scheduled" in w.statusBar().currentMessage(),
           "Send later hands the server a draft with a send time")
+    # ...and the list says so: in the Outbox while it waits here, and once the server has it
+    import time as _t
+    w.settings.set("send/delay_sec", 0)
+    row = {"id": "srv1", "subject": "Quarterly", "received": "2027-01-01T00:00:00Z",
+           "sender_name": "", "sender_addr": "", "is_read": 1, "size": 0, "importance": "normal",
+           "last_verb": None, "flag": "notFlagged", "has_attachments": 0, "to_recipients": "[]",
+           "cc_recipients": "[]", "categories": None, "meeting": 0}
+    model = w.msg_list.model_
+    model.scheduled = {"srv1": _t.time() + 7200}
+    check(model.text(row, "subject").startswith("[Scheduled ") and model.icon(row, "status"),
+          "a message the server holds for later shows its send time in the list")
+    model.scheduled = {}
+    check(model.text(row, "subject") == "Quarterly", "...and a normal one doesn't")
 
 
 def _ink(img, x0: int, x1: int) -> int:

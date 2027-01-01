@@ -852,6 +852,13 @@ class MainWindow(QMainWindow):
             box = self.mailboxes.for_folder(self._current_folder)
             rows = self.store.outbox_rows(folder["mailbox_id"], folder["id"],
                                           box.display_name if box else "") + list(rows)
+        # messages waiting for a send time: held by the server, or still here in the Outbox
+        held = self.store.scheduled_map()
+        for item in self.store.outbox_items():
+            due = json.loads(item["payload"]).get("deliver_at")
+            if due and due > time.time():
+                held[f"outbox:{item['id']}"] = due
+        self.msg_list.model_.scheduled = held
         self.msg_list.folder_id = self._current_folder  # for dragging messages out
         self.msg_list.set_messages(rows, bool(folder) and folder["well_known"] in OUTGOING
                                    and folders is None)
@@ -2732,6 +2739,7 @@ class MainWindow(QMainWindow):
                 return
             self._outbox_changed()
             if p["deliver_at"]:
+                self.store.schedule_add(p["draft_id"], p["deliver_at"])
                 when = dt.datetime.fromtimestamp(p["deliver_at"]).strftime("%a %b %d, %H:%M")
                 self.statusBar().showMessage(
                     f"Scheduled: \"{title}\" for {when}. The server has it "
@@ -2913,6 +2921,8 @@ class MainWindow(QMainWindow):
                         refused.append((p["subject"], str(exc)))
                     continue
                 log.info("outbox: %r sent (%s)", p["subject"], p.get("server_says", "-"))
+                if p.get("deliver_at") and p.get("draft_id"):
+                    self.store.schedule_add(p["draft_id"], p["deliver_at"])
                 self.store.outbox_remove(item["id"])
                 drop_files(p)
                 sent.append(p)

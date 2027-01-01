@@ -123,6 +123,12 @@ CREATE TABLE IF NOT EXISTS outbox(
     error TEXT,                     -- why the last try failed
     refused INTEGER DEFAULT 0       -- 1: the server refused it: waits for you, not retried
 );
+-- Messages the server holds for later delivery (Send later): id -> when it goes out. Only so
+-- the list can say so; the server does the sending.
+CREATE TABLE IF NOT EXISTS scheduled(
+    message_id TEXT PRIMARY KEY,
+    due REAL NOT NULL               -- epoch seconds
+);
 -- Pictures a cached body shows with cid: links (its inline attachments), by content id
 -- (cid_key). They count toward the body's size in the cache, and leave with it.
 CREATE TABLE IF NOT EXISTS inline_images(
@@ -1527,6 +1533,17 @@ class Store:
     def outbox_remove(self, item_id: int) -> None:
         with self.conn as c:
             c.execute("DELETE FROM outbox WHERE id=?", (item_id,))
+
+    def schedule_add(self, message_id: str, due: float) -> None:
+        with self.conn as c:
+            c.execute("DELETE FROM scheduled WHERE due < ?", (time.time() - 86400,))
+            c.execute("INSERT OR REPLACE INTO scheduled(message_id, due) VALUES(?,?)",
+                      (message_id, due))
+
+    def scheduled_map(self) -> dict[str, float]:
+        """Server-held messages still waiting for their send time: id -> when."""
+        return dict(self.conn.execute("SELECT message_id, due FROM scheduled WHERE due > ?",
+                                      (time.time(),)).fetchall())
 
     def outbox_counts(self) -> dict[str, int]:
         """Waiting messages per mailbox."""
