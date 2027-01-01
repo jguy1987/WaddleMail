@@ -52,6 +52,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/waddlemail.desktop
 - Delay sending: Preferences > General > Delay sending keeps each message in the Outbox for 5 to 60 seconds, with a countdown and Undo in the status bar, before it goes out
 - Send later: a toolbar button in the message window picks a date and time; the server holds the message and sends it then, even with WaddleMail closed (it shows in the Outbox folder until it goes; delete it there to cancel)
 - Messages waiting for a send time (Send later) are marked in the list: a clock icon and "[Scheduled Fri 8:00 AM]" before the subject, in the Outbox while WaddleMail holds them and once the server does
+- In the dark theme the message editor is dark too, and still sends as it did: black text on the recipient's background (your default colour); black text and white backgrounds in quoted replies, signatures and pasted text are handled the same way
 - Fixed: a message taken out of the Outbox to edit was lost if its window was closed; it now asks, and can put it back
 - A log file (waddlemail.log in the data folder), and a scheduled message reports where the server put it
 

@@ -1,5 +1,5 @@
-"""A WYSIWYG editor: a white page (as the recipient sees it, whatever the app theme) with a
-formatting bar: font, size, bold, italic, underline, strikethrough, colour, highlight,
+"""A WYSIWYG editor: a white page in the light theme, a dark one in the dark theme (see
+"Dark page" below for how it still sends black-on-white), with a formatting bar: font, size, bold, italic, underline, strikethrough, colour, highlight,
 bullets, numbering, indent, alignment, link, picture and clear formatting. It can switch to
 plain text. Used for composing mail and for signatures.
 
@@ -12,19 +12,72 @@ import mimetypes
 import os
 import re
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRect, QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QPoint, QRect, QRectF, QSize, Qt, QUrl
 from PySide6.QtGui import (
     QAction, QColor, QFont, QImage, QPainter, QPalette, QPen, QTextBlockFormat,
     QTextCharFormat, QTextCursor, QTextDocument, QTextImageFormat, QTextListFormat,
 )
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QFileDialog, QFontComboBox, QInputDialog, QMessageBox, QTextEdit,
+    QApplication, QColorDialog, QComboBox, QFileDialog, QFontComboBox, QInputDialog, QMessageBox, QTextEdit,
     QToolBar, QVBoxLayout, QWidget,
 )
 
 from ..inline import data_uri
 from ..linkify import trim_url
 from . import iconset
+
+# -- Dark page ------------------------------------------------------------------------------
+# In the dark theme the page is dark and the text light, but the message must not be: the
+# recipient's client shows what we send. So text in the editor's default colour carries no
+# colour of its own (it shows in the theme's text colour) and html() puts your chosen default
+# colour on the body, which is what goes out. Coming in (a quoted reply, a signature, a draft,
+# a paste), black text and white backgrounds are dropped the same way, so they don't end up
+# black on dark or light on white; they are black on white again when sent.
+_COLOR_RE = re.compile(r"""(?<![-\w])color\s*:\s*([^;"'}]+)\s*;?""", re.I)
+_BG_RE = re.compile(r"""background(?:-color)?\s*:\s*([^;"'}]+)\s*;?""", re.I)
+_ATTR_RE = re.compile(r"""\s(color|bgcolor)\s*=\s*["']?([^"'\s>]+)["']?""", re.I)
+
+
+def _rgb(value: str):
+    value = value.strip().lower()
+    names = {"black": (0, 0, 0), "white": (255, 255, 255)}
+    if value in names:
+        return names[value]
+    m = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6})", value)
+    if m:
+        h = m.group(1)
+        h = "".join(c * 2 for c in h) if len(h) == 3 else h
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    m = re.fullmatch(r"rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", value)
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def _near_black(value: str) -> bool:
+    rgb = _rgb(value)
+    return rgb is not None and max(rgb) <= 0x40 and max(rgb) - min(rgb) <= 0x10
+
+
+def _near_white(value: str) -> bool:
+    rgb = _rgb(value)
+    return rgb is not None and min(rgb) >= 0xF0
+
+
+def for_dark_page(html: str) -> str:
+    """HTML coming into the dark page: without its black text and its white backgrounds."""
+    html = _COLOR_RE.sub(lambda m: "" if _near_black(m.group(1)) else m.group(0), html)
+    html = _BG_RE.sub(lambda m: "" if _near_white(m.group(1)) else m.group(0), html)
+
+    def attr(m):
+        dark = _near_black if m.group(1).lower() == "color" else _near_white
+        return "" if dark(m.group(2)) else m.group(0)
+    return _ATTR_RE.sub(attr, html)
+
+
+def with_body_color(html: str, color: str) -> str:
+    """The editor's HTML with `color` as the body's text colour (what the unset text shows as
+    to the recipient)."""
+    return re.sub(r'<body style="', f'<body style="color:{color};', html, count=1)
+
 
 SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72]
 PICTURE_WIDTH = 640                  # wider pictures go in at this width (the file is kept)
@@ -342,6 +395,11 @@ class _Edit(QTextEdit):
                     self._owner.insert_picture(bytes(data), "image/png")
                     return
         before = self.textCursor().selectionStart()
+        if self._owner.dark and source.hasHtml():  # (see Dark page)
+            adapted = QMimeData()
+            adapted.setHtml(for_dark_page(source.html()))
+            adapted.setText(source.text())
+            source = adapted
         super().insertFromMimeData(source)
         if not self._owner.is_plain():
             self.autolink(before, self.textCursor().position())
@@ -365,11 +423,14 @@ class RichEditor(QWidget):
         self.edit = _Edit(self)
         self.edit.setAcceptRichText(True)
         self.edit.setTabChangesFocus(False)
-        # a white page with black text, like the message will look (dark theme or not)
-        pal = self.edit.palette()
-        pal.setColor(QPalette.ColorRole.Base, QColor("white"))
-        pal.setColor(QPalette.ColorRole.Text, QColor("black"))
-        self.edit.setPalette(pal)
+        # Light theme: a white page with black text, like the message will look. Dark theme: a
+        # dark page (the theme's own), which still sends as black on white (see Dark page).
+        self.dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        if not self.dark:
+            pal = self.edit.palette()
+            pal.setColor(QPalette.ColorRole.Base, QColor("white"))
+            pal.setColor(QPalette.ColorRole.Text, QColor("black"))
+            self.edit.setPalette(pal)
         lay.addWidget(self.bar)
         lay.addWidget(self.edit, 1)
         self._plain = False
@@ -448,9 +509,19 @@ class RichEditor(QWidget):
         fmt = QTextCharFormat()
         fmt.setFontFamilies([family])
         fmt.setFontPointSize(size)
-        fmt.setForeground(self._default_color)
+        self._default_foreground(fmt)
         self.edit.setCurrentCharFormat(fmt)
         self._show_format(fmt)
+
+    def _default_foreground(self, fmt: QTextCharFormat) -> None:
+        if self.dark:
+            fmt.clearForeground()  # shows in the theme's text colour; sent as the default colour
+        else:
+            fmt.setForeground(self._default_color)
+
+    def adapt(self, html: str) -> str:
+        """HTML on its way into this editor (see Dark page)."""
+        return for_dark_page(html) if self.dark else html
 
     def is_plain(self) -> bool:
         return self._plain
@@ -473,7 +544,8 @@ class RichEditor(QWidget):
             self.edit.moveCursor(QTextCursor.MoveOperation.Start)
 
     def html(self) -> str:
-        return self.edit.toHtml()
+        html = self.edit.toHtml()
+        return with_body_color(html, self._default_color.name()) if self.dark else html
 
     def text(self) -> str:
         return self.edit.toPlainText()
@@ -599,7 +671,7 @@ class RichEditor(QWidget):
         doc_font = self.edit.document().defaultFont()
         fmt.setFontFamilies([doc_font.family()])
         fmt.setFontPointSize(doc_font.pointSizeF())
-        fmt.setForeground(self._default_color)
+        self._default_foreground(fmt)
         if cursor.hasSelection():
             cursor.setCharFormat(fmt)
         self.edit.setCurrentCharFormat(fmt)

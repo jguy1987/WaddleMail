@@ -142,3 +142,50 @@ def test_a_page_too_big_for_set_html_is_loaded_from_a_file(qapp, tmp_path):
     assert not os.path.exists(path) and os.path.exists(r.calls[-1][1])
     mv._forget_big_page(r)                      # (moving on to another message)
     assert not os.path.exists(r.calls[-1][1]) and r._big_page is None
+
+
+def test_dark_page_drops_black_text_and_white_backgrounds_coming_in():
+    from waddlemail.ui.rich_editor import for_dark_page
+    html = ('<p style="color:#000000; font-size:11pt">a</p><span style="color: black">b</span>'
+            '<td bgcolor="#ffffff" style="background-color:white;">c</td>'
+            '<font color="#111111">d</font>'
+            '<span style="color:#1f3864">e</span><span style="color:red;background:#ffff00">f</span>')
+    out = for_dark_page(html)
+    assert "#000000" not in out and "black" not in out and "#111111" not in out
+    assert "bgcolor" not in out and "white" not in out
+    assert "#1f3864" in out and "color:red" in out and "#ffff00" in out  # real colours stay
+    assert "font-size:11pt" in out
+
+
+def _dark_editor(qapp):
+    from PySide6.QtGui import QColor, QPalette
+    old = qapp.palette()
+    pal = QPalette(old)
+    pal.setColor(QPalette.ColorRole.Base, QColor("#171b25"))
+    qapp.setPalette(pal)
+    try:
+        ed = RichEditor()
+    finally:
+        qapp.setPalette(old)
+    ed.set_default_font("Calibri", 11, "#000000")
+    return ed
+
+
+def test_dark_page_still_sends_black_on_white(qapp):
+    ed = _dark_editor(qapp)
+    assert ed.dark and ed.edit.palette().color(ed.edit.palette().ColorRole.Base).lightness() < 128
+    ed.edit.setFocus()
+    ed.edit.textCursor().insertText("Hello there")
+    html = ed.html()
+    assert "<body style=\"color:#000000;" in html  # the default colour, for the recipient
+    assert "Hello there" in html
+    assert "color:#e" not in html.lower() and "color:#f" not in html.lower()  # no light text
+    ed.edit.setHtml(ed.adapt(html))  # (and back in, as when a draft is reopened)
+    assert "color:#000000" not in ed.edit.toHtml()
+    assert ed.html().count("color:#000000") == 1
+
+
+def test_light_page_is_unchanged(qapp):
+    ed = make(qapp)
+    assert not ed.dark
+    assert "<body style=\"color:" not in ed.html()

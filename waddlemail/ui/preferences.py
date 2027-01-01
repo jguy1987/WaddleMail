@@ -274,7 +274,7 @@ class PreferencesDialog(QDialog):
         account_id = self.sig_account.currentData()
         html, on_new, on_reply = self._signatures.get(account_id, ("", True, True))
         if html:
-            self.sig_editor.edit.setHtml(html)
+            self.sig_editor.edit.setHtml(self.sig_editor.adapt(html))
         else:
             self.sig_editor.edit.clear()
         self.sig_new.setChecked(on_new)

@@ -179,7 +179,7 @@ class ComposeWindow(QMainWindow):
         cursor = edit.textCursor()
         if sig:  # a line to write on, then the signature
             cursor.insertBlock()
-            cursor.insertHtml(sig)
+            cursor.insertHtml(self.editor.adapt(sig))
         if self.original is not None and original_body is not None:
             cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.insertBlock()
@@ -187,8 +187,8 @@ class ComposeWindow(QMainWindow):
             sent = format_sent(self.original["received"])
             ctype, content = original_body
             if as_html:
-                cursor.insertHtml(quote_html(self.original, sent,
-                                             quotable_html(ctype, content)))
+                cursor.insertHtml(self.editor.adapt(quote_html(
+                    self.original, sent, quotable_html(ctype, content))))
             else:
                 cursor.insertText(quote_text(self.original, sent, body_text(ctype, content)))
             # Marks where the quote starts, and moves along as text is typed above it. (Made
@@ -227,7 +227,7 @@ class ComposeWindow(QMainWindow):
         if self.editor.is_plain():
             cursor.insertText(body_text("html", html_sig))
         else:
-            cursor.insertHtml(_fragment(html_sig))
+            cursor.insertHtml(self.editor.adapt(_fragment(html_sig)))
 
     def _plain_toggled(self, plain: bool):
         if plain and self.editor.edit.document().isModified() and not self.editor.is_plain():
@@ -261,7 +261,7 @@ class ComposeWindow(QMainWindow):
         self.act_cc.setChecked(bool(cc))
         self.act_bcc.setChecked(bool(bcc))
         if html:
-            self.editor.edit.setHtml(body)
+            self.editor.edit.setHtml(self.editor.adapt(body))
         else:
             self.editor.edit.setPlainText(body)
         self.attachments.add(attachments)
