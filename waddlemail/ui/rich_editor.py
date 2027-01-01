@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from ..inline import data_uri
 from ..linkify import trim_url
-from . import iconset
+from . import iconset, spellcheck
 
 # -- Dark page ------------------------------------------------------------------------------
 # In the dark theme the page is dark and the text light, but the message must not be: the
@@ -281,8 +281,51 @@ class _Edit(QTextEdit):
             painter.drawRect(r)
         painter.end()
 
+    def _spelling_actions(self, menu, pos) -> None:
+        """At the top of the menu: corrections for a misspelled word under the mouse."""
+        spell = self._owner.speller
+        if spell is None:
+            return
+        cursor = self.cursorForPosition(pos)
+        block = cursor.block()
+        found = spellcheck.word_at(block.text(), cursor.positionInBlock())
+        limit = self._owner.spell_limit()
+        if found is None or (limit is not None and block.position() >= limit):
+            return
+        start, end, word = found
+        if spell.ok(word):
+            return
+        first = menu.actions()[0] if menu.actions() else None
+        suggestions = spell.suggest(word)
+        for choice in suggestions:
+            act = QAction(choice, menu)
+            font = act.font()
+            font.setBold(True)
+            act.setFont(font)
+            act.triggered.connect(lambda _=False, c=choice: self._replace(block, start, end, c))
+            menu.insertAction(first, act)
+        if not suggestions:
+            none = QAction("(no suggestions)", menu)
+            none.setEnabled(False)
+            menu.insertAction(first, none)
+        menu.insertSeparator(first)
+        add = QAction(f"Add “{word}” to dictionary", menu)
+        add.triggered.connect(lambda: (spell.add(word), self._owner.respell()))
+        ignore = QAction("Ignore", menu)
+        ignore.triggered.connect(lambda: (spell.ignore(word), self._owner.respell()))
+        for act in (add, ignore):
+            menu.insertAction(first, act)
+        menu.insertSeparator(first)
+
+    def _replace(self, block, start: int, end: int, text: str) -> None:
+        cursor = QTextCursor(block)
+        cursor.setPosition(block.position() + start)
+        cursor.setPosition(block.position() + end, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(text)
+
     def contextMenuEvent(self, event):
         menu = self.createStandardContextMenu(event.pos())
+        self._spelling_actions(menu, event.pos())
         pos = self.picture_at(event.pos())
         fmt = self.picture_format(pos) if pos is not None else None
         if fmt is not None:
@@ -435,6 +478,9 @@ class RichEditor(QWidget):
         lay.addWidget(self.edit, 1)
         self._plain = False
         self._default_color = QColor("black")
+        self.speller = None
+        self.spell_limit = lambda: None
+        self._highlighter = None
 
         self.font_box = QFontComboBox()
         self.font_box.setMaximumWidth(180)
@@ -512,6 +558,23 @@ class RichEditor(QWidget):
         self._default_foreground(fmt)
         self.edit.setCurrentCharFormat(fmt)
         self._show_format(fmt)
+
+    # -- spelling (see spellcheck.py) -----------------------------------------------------
+    def set_speller(self, spell, limit=None) -> None:
+        """Check the text against `spell` (None: stop). `limit()` gives the document position
+        the checking stops at (where a reply's quoted original starts), or None."""
+        if self._highlighter is not None:
+            self._highlighter.setDocument(None)
+            self._highlighter = None
+        self.speller = spell
+        self.spell_limit = limit or (lambda: None)
+        if spell is not None:
+            self._highlighter = spellcheck.Highlighter(self.edit.document(), spell,
+                                                       self.spell_limit)
+
+    def respell(self) -> None:
+        if self._highlighter is not None:
+            self._highlighter.rehighlight()
 
     def _default_foreground(self, fmt: QTextCharFormat) -> None:
         if self.dark:

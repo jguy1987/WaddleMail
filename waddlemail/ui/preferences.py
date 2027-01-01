@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..settings import Settings
-from . import theme
+from . import spellcheck, theme
 from .tray import MODES
 
 
@@ -171,6 +171,22 @@ class PreferencesDialog(QDialog):
         fmt.addWidget(self.text_format)
         fmt.addStretch()
         f.addRow("Write new mail in:", fmt)
+        self.spell = QCheckBox("Check spelling as I write")
+        self.spell.setChecked(settings.get("compose/spell") and spellcheck.available())
+        self.spell_lang = QComboBox()
+        self.spell_lang.addItem("Match the system language", "")
+        for tag in spellcheck.languages():
+            self.spell_lang.addItem(tag, tag)
+        self.spell_lang.setCurrentIndex(
+            max(self.spell_lang.findData(settings.get("compose/spell_lang")), 0))
+        if not spellcheck.available() or not spellcheck.languages():
+            self.spell.setEnabled(False)
+            self.spell.setChecked(False)
+            self.spell.setToolTip("Needs pyenchant and a dictionary (Hunspell) installed")
+        self.spell.toggled.connect(self.spell_lang.setEnabled)
+        self.spell_lang.setEnabled(self.spell.isChecked())
+        f.addRow(self.spell)
+        f.addRow("Dictionary:", self.spell_lang)
         self.font_box = QFontComboBox()
         self.font_box.setCurrentFont(QFont(settings.get("compose/font")))
         # A font that isn't installed shows as its stand-in (Calibri as Carlito, say); save
@@ -284,6 +300,9 @@ class PreferencesDialog(QDialog):
     def _save(self) -> None:
         s = self.s
         s.set("compose/html", self.html_format.isChecked())
+        if self.spell.isEnabled():  # (else it was never on offer: keep what was chosen)
+            s.set("compose/spell", self.spell.isChecked())
+            s.set("compose/spell_lang", self.spell_lang.currentData())
         if self.font_box.currentFont().family() != self._shown_font:
             s.set("compose/font", self.font_box.currentFont().family())
         s.set("compose/size", self.font_size.value())

@@ -2576,7 +2576,9 @@ class MainWindow(QMainWindow):
         s = self.settings
         win = ComposeWindow(self._compose_accounts(), suggestions(self.store),
                             {"html": s.get("compose/html"), "font": s.get("compose/font"),
-                             "size": s.get("compose/size"), "color": s.get("compose/color")},
+                             "size": s.get("compose/size"), "color": s.get("compose/color"),
+                             "spell": s.get("compose/spell"),
+                             "spell_lang": s.get("compose/spell_lang")},
                             self.store.signature, parent=self, **kwargs)
         win.sendRequested.connect(self.send_message)
         win.draftRequested.connect(self.save_draft)

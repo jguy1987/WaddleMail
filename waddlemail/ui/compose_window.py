@@ -29,7 +29,7 @@ from ..contacts import format_address
 from ..inline import extract_inline
 from ..linkify import linkify_html
 from ..text import body_text
-from . import dnd, iconset
+from . import dnd, iconset, spellcheck
 from .attachment_bar import AttachmentBar
 from .recipients import RecipientEdit
 from .render import quotable_html
@@ -161,6 +161,10 @@ class ComposeWindow(QMainWindow):
         self._fill_body(original_body, defaults.get("html", True))
         if not defaults.get("html", True):
             self.act_plain.setChecked(True)
+        if defaults.get("spell", True):  # (not in the quoted original of a reply)
+            self.editor.set_speller(
+                spellcheck.make(defaults.get("spell_lang", "")),
+                lambda: self._quote_at.position() if self._quote_at is not None else None)
         self.editor.edit.document().setModified(False)
         self._title()
         (self.to if not self.to.text().strip() else

@@ -28,6 +28,8 @@ DEFAULTS = {
     "view/splash": True,           # splash screen while starting
     "reminders/enabled": True,     # event reminders (window + notification)
     "compose/html": True,          # write new mail in HTML (else plain text)
+    "compose/spell": True,         # underline misspelled words while writing
+    "compose/spell_lang": "",      # its dictionary, e.g. en_GB; empty = the system's language
     "compose/font": "Calibri",     # default font for new mail...
     "compose/size": 11,            # ...its size in points...
     "compose/color": "#000000",    # ...and colour

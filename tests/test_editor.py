@@ -189,3 +189,36 @@ def test_light_page_is_unchanged(qapp):
     ed = make(qapp)
     assert not ed.dark
     assert "<body style=\"color:" not in ed.html()
+
+
+def test_spell_word_finding_skips_addresses_acronyms_and_codes():
+    from waddlemail.ui import spellcheck
+    text = "Helo wrold, see https://exmaple.com or me@exmaple.com. NASA plan B7 abc123 McDonald don't"
+    assert [w for _, _, w in spellcheck.words_in(text)] == ["Helo", "wrold", "see", "or", "plan",
+                                                            "don't"]
+    assert spellcheck.word_at("Helo there", 2) == (0, 4, "Helo")
+    assert spellcheck.word_at("Helo there", 5) is None or spellcheck.word_at("Helo there", 5)[2] == "there"
+
+
+def test_misspelled_words_are_underlined_and_never_sent(qapp, tmp_path, monkeypatch):
+    import pytest
+    from waddlemail.ui import spellcheck
+    if not spellcheck.available() or "en_US" not in spellcheck.languages():
+        pytest.skip("no en_US dictionary")
+    from waddlemail import config
+    monkeypatch.setattr(config, "data_dir", lambda: tmp_path)
+    spellcheck.speller.cache_clear()
+    ed = make(qapp)
+    ed.set_speller(spellcheck.make("en_US"))
+    ed.edit.setPlainText("Hello wrold")
+    ed.respell()
+    layout = ed.edit.document().firstBlock().layout()
+    marked = [(f.start, f.length) for f in layout.formats()
+              if f.format.underlineStyle() == f.format.UnderlineStyle.SpellCheckUnderline]
+    assert marked == [(6, 5)]  # only "wrold"
+    assert "underline" not in ed.html().lower() and "spellcheck" not in ed.html().lower()
+    spell = spellcheck.make("en_US")
+    assert not spell.ok("wrold") and "world" in spell.suggest("wrold")
+    spell.add("wrold")
+    assert spell.ok("wrold") and (tmp_path / "spelling-en_US.txt").exists()
+    spellcheck.speller.cache_clear()
