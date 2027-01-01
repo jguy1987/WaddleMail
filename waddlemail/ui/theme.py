@@ -247,8 +247,8 @@ _applied: bool | None = None  # whether the theme now on the application is dark
 
 def apply(mode: str) -> bool:
     """Put the theme on the whole application; safe to call again when the setting changes.
-    Returns whether the light/dark side changed (icons are tinted as they load, so those
-    already on screen keep their old colour until the next start)."""
+    Returns whether the light/dark side changed (the caller then redraws what it drew in the
+    old colours, see MainWindow._retheme)."""
     global _applied
     app = QApplication.instance()
     dark = is_dark(mode)
