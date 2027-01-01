@@ -22,7 +22,8 @@ MODES = (("system", "Match the system"), ("light", "Light"), ("dark", "Dark"))
 RADIUS = 10
 
 LIGHT = {
-    "window": "#e9eef8", "window2": "#dfe6f5",        # the wash behind everything
+    "window": "#e9ecf8", "window2": "#dfe6f5",        # the wash behind everything
+    "g1": "#e6effd", "g2": "#e8eafa", "g3": "#f0e9f8",  # ...a blue to lavender gradient
     "base": "#fbfcff", "alt": "#f1f5fc",               # list and editor backgrounds
     "text": "#1b2030", "dim": "#6b7488", "disabled": "#a6adbd",
     "accent": "#3b82f6", "accent2": "#2563eb", "on_accent": "#ffffff",
@@ -33,14 +34,15 @@ LIGHT = {
     "link": "#2563eb", "scroll": "rgba(40,55,95,0.28)", "scroll_hover": "rgba(40,55,95,0.5)",
 }
 DARK = {
-    "window": "#12151d", "window2": "#1a1f2c",
-    "base": "#171b25", "alt": "#1c2130",
+    "window": "#110e24", "window2": "#0f1730",
+    "g1": "#0c1a3f", "g2": "#141233", "g3": "#0a0612",  # deep navy, through indigo, to black-purple
+    "base": "#10132a", "alt": "#161a36",
     "text": "#e7eaf3", "dim": "#8b93a8", "disabled": "#576078",
-    "accent": "#5b9bff", "accent2": "#3b82f6", "on_accent": "#0b1020",
-    "glass_hi": "rgba(255,255,255,0.10)", "glass_lo": "rgba(255,255,255,0.04)",
-    "edge": "rgba(255,255,255,0.16)", "line": "rgba(255,255,255,0.10)",
-    "hover": "rgba(91,155,255,0.16)", "press": "rgba(91,155,255,0.28)",
-    "field": "rgba(255,255,255,0.06)", "menu": "#1e2332", "tip": "#e7eaf3", "tip_text": "#12151d",
+    "accent": "#6a9bff", "accent2": "#8060f0", "on_accent": "#0b1020",
+    "glass_hi": "rgba(130,140,255,0.16)", "glass_lo": "rgba(150,90,255,0.05)",
+    "edge": "rgba(165,170,255,0.24)", "line": "rgba(150,150,255,0.15)",
+    "hover": "rgba(120,130,255,0.20)", "press": "rgba(130,110,255,0.32)",
+    "field": "rgba(150,150,255,0.08)", "menu": "#181a35", "tip": "#e7eaf3", "tip_text": "#12151d",
     "link": "#7db1ff", "scroll": "rgba(255,255,255,0.22)", "scroll_hover": "rgba(255,255,255,0.42)",
 }
 
@@ -103,7 +105,7 @@ def stylesheet(dark: bool) -> str:
     r = RADIUS
     sheet = """
 QMainWindow, QDialog {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 @window2, stop:1 @window);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 @g1, stop:0.55 @g2, stop:1 @g3);
 }
 QWidget { selection-background-color: @accent; selection-color: @on_accent; }
 
